@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { Check, CircleSlash, Pencil, X } from 'lucide-react';
-import { FINAL_SESSION_STATUSES } from '@test-orbit/shared';
+import { Check, CircleSlash, Pencil, RefreshCw, X } from 'lucide-react';
+import { CODE_LANGUAGE_LABELS, FINAL_SESSION_STATUSES, RUN_VERDICT_LABELS, isRunnableLanguage, type CodeLanguage } from '@test-orbit/shared';
 import { Badge, EvaluationBadge, SessionStatusBadge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Card, CardBody, CardHeader, DescriptionList } from '@/components/ui/Card';
@@ -192,6 +192,17 @@ function QuestionRow({ q, sessionId, final, admin, onChanged }: { q: SessionQues
   const [correctOpen, setCorrectOpen] = useState(false);
   const canEvaluate = final && q.type === 'CODING' && q.marksAwarded === null;
   const canCorrect = final && admin.role === 'ADMIN' && (q.marksAwarded !== null || q.type === 'MCQ');
+  const canRerun = final && admin.role === 'ADMIN' && q.type === 'CODING' && Boolean(q.answerText?.trim()) && isRunnableLanguage(q.language);
+  const toast = useToast();
+  // Run every test case again (e.g. after fixing a test case); replaces the marks, audited.
+  const rerun = useMutation({
+    mutationFn: () => api.post(`/admin/assessments/${sessionId}/questions/${q.id}/auto-evaluate`, {}),
+    onSuccess: () => {
+      toast.success(`Q${q.position} re-evaluated`, 'The test results and marks are updated.');
+      onChanged();
+    },
+    onError: (e) => toast.error('Could not run the tests', errorMessage(e)),
+  });
 
   return (
     <div className="px-5 py-4">
@@ -233,12 +244,20 @@ function QuestionRow({ q, sessionId, final, admin, onChanged }: { q: SessionQues
         </ul>
       ) : (
         <div className="mt-3">
+          {(q.language || (q.runCount ?? 0) > 0) && (
+            <p className="mb-1.5 flex flex-wrap items-center gap-2 text-xs text-ink-muted">
+              {q.language && <Badge tone="dark">{CODE_LANGUAGE_LABELS[q.language as CodeLanguage] ?? q.language}</Badge>}
+              {(q.runCount ?? 0) > 0 && <span>Ran the code {q.runCount} time(s) during the assessment</span>}
+            </p>
+          )}
           {q.answerText?.trim() ? (
             // Rendered as plain text inside <pre> — never interpreted as HTML.
             <pre className="max-h-96 overflow-auto rounded-xl bg-navy-950 p-4 font-mono text-[13px] leading-6 text-slate-100">{q.answerText}</pre>
           ) : (
             <p className="text-sm italic text-ink-subtle">No answer submitted.</p>
           )}
+          {q.language === 'html' && q.answerText?.trim() && <HtmlPreview id={q.id} html={q.answerText} />}
+          {q.autoEvaluation && <AutoEvaluation auto={q.autoEvaluation} />}
           {q.evaluatedAt && (
             <p className="mt-2 text-xs text-ink-subtle">
               {q.evaluatedBy ? `Evaluated by ${q.evaluatedBy.name}` : 'Auto-evaluated'} · {fmtDateTime(q.evaluatedAt)}
@@ -247,7 +266,7 @@ function QuestionRow({ q, sessionId, final, admin, onChanged }: { q: SessionQues
           )}
         </div>
       )}
-      {(canEvaluate || canCorrect) && (
+      {(canEvaluate || canCorrect || canRerun) && (
         <div className="mt-3 flex gap-2">
           {canEvaluate && (
             <Button size="sm" onClick={() => setEvalOpen(true)}>
@@ -257,6 +276,11 @@ function QuestionRow({ q, sessionId, final, admin, onChanged }: { q: SessionQues
           {canCorrect && (
             <Button size="sm" variant="secondary" icon={<Pencil className="size-3.5" />} onClick={() => setCorrectOpen(true)}>
               Correct marks
+            </Button>
+          )}
+          {canRerun && (
+            <Button size="sm" variant="secondary" icon={<RefreshCw className="size-3.5" />} loading={rerun.isPending} onClick={() => rerun.mutate()}>
+              Re-run tests
             </Button>
           )}
         </div>
@@ -445,6 +469,83 @@ export function EventTimeline({ events }: { events: SessionEvent[] }) {
           })}
         </ol>
       )}
+    </div>
+  );
+}
+
+/** Automatic marking of a coding answer: status, and per test case (hidden ones too) the result. */
+function AutoEvaluation({ auto }: { auto: NonNullable<SessionQuestionDetail['autoEvaluation']> }) {
+  const r = auto.result;
+  if (auto.status === 'PENDING') {
+    return (
+      <p className="mt-2 text-xs text-amber-700">
+        Automatic marking in progress{auto.attempts > 0 ? ` (attempt ${auto.attempts + 1}; the code runner was busy: ${r?.error ?? 'retrying'})` : ''}.
+      </p>
+    );
+  }
+  if (auto.status === 'FAILED') return <p className="mt-2 text-xs text-red-700">Automatic marking was not possible: {r?.error ?? 'unknown error'}</p>;
+  const tests = r?.tests ?? [];
+  return (
+    <div className="mt-2 rounded-lg border border-line p-3">
+      <p className="text-sm font-medium text-ink">
+        Automatic marking: {r?.passed}/{r?.total} test case(s) passed → {fmtMarks(r?.marksAwarded ?? 0)} marks
+        {r?.evaluatedAt && <span className="font-normal text-ink-subtle"> · {fmtDateTime(r.evaluatedAt)}</span>}
+      </p>
+      <ul className="mt-2 space-y-1">
+        {tests.map((t) => (
+          <li key={t.index}>
+            <details className="text-xs">
+              <summary className="flex cursor-pointer flex-wrap items-center gap-2">
+                <span className="font-medium text-ink">Test {t.index + 1}</span>
+                <span className="text-ink-subtle">{t.isSample ? 'sample' : 'hidden'} · weight {t.weight}</span>
+                <span className={cn('rounded-full px-2 py-0.5 font-medium', t.verdict === 'PASSED' ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700')}>
+                  {RUN_VERDICT_LABELS[t.verdict]}
+                </span>
+                {t.timeMs != null && <span className="text-ink-subtle">{t.timeMs} ms</span>}
+              </summary>
+              <div className="mt-1.5 grid gap-2 sm:grid-cols-3">
+                <ReviewOutput label="Input" text={t.input} />
+                <ReviewOutput label="Expected output" text={t.expectedOutput ?? ''} />
+                <ReviewOutput label="Student's output" text={t.compileOutput || t.stdout} />
+              </div>
+              {t.stderr && <ReviewOutput label="Error output" text={t.stderr} />}
+            </details>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function ReviewOutput({ label, text }: { label: string; text: string }) {
+  return (
+    <div className="min-w-0">
+      <p className="font-medium text-ink-muted">{label}</p>
+      <pre className="mt-0.5 max-h-40 overflow-auto rounded bg-canvas px-2 py-1 font-mono whitespace-pre-wrap text-ink">{text === '' ? '(empty)' : text}</pre>
+    </div>
+  );
+}
+
+/** HTML answers: rendered in a sandboxed frame (no network, no access to this site), on request. */
+function HtmlPreview({ id, html }: { id: string; html: string }) {
+  const [shown, setShown] = useState(false);
+  const form = useRef<HTMLFormElement>(null);
+  return (
+    <div className="mt-2">
+      <Button
+        size="sm"
+        variant="secondary"
+        onClick={() => {
+          setShown(true);
+          setTimeout(() => form.current?.submit(), 0);
+        }}
+      >
+        Preview HTML
+      </Button>
+      <form ref={form} method="post" action="/api/code-preview" target={`review-preview-${id}`} className="hidden">
+        <input type="hidden" name="html" value={html} readOnly />
+      </form>
+      {shown && <iframe name={`review-preview-${id}`} title="Student's HTML preview" sandbox="allow-scripts allow-modals" className="mt-2 h-72 w-full rounded-lg border border-line bg-white" />}
     </div>
   );
 }

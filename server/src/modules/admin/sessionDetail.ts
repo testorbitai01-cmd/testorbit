@@ -86,6 +86,10 @@ export async function buildSessionDetail(sessionId: string) {
       answered,
       selectedOptionId: a?.selectedOptionId ?? null,
       answerText: a?.answerText ?? null,
+      /** Coding: the language the answer was written in, runs used and automatic marking. */
+      language: a?.language ?? null,
+      runCount: sq.runCount,
+      autoEvaluation: sq.autoEvalStatus ? { status: sq.autoEvalStatus, attempts: sq.autoEvalAttempts, result: sq.autoEvalResult } : null,
       savedAt: a?.savedAt ?? null,
       isCorrect: sq.isCorrect,
       marksAwarded: awarded,

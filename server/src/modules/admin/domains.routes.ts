@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { BULK_DELETE_CONFIRMATION, domainCreateSchema, domainSlugSchema, domainUpdateSchema, slugify } from '@test-orbit/shared';
 import { z } from 'zod';
 import { audit } from '../../lib/audit.js';
+import { currentClusterId, findClusterDomain } from '../../lib/cluster.js';
 import { conflict, notFound, unprocessable } from '../../lib/errors.js';
 import { Prisma, prisma, type Tx } from '../../lib/prisma.js';
 import { photoStorage } from '../../lib/storage.js';
@@ -15,7 +16,9 @@ export const domainsRouter = Router();
 const slugParam = z.object({ slug: domainSlugSchema });
 
 domainsRouter.get('/', async (_req, res) => {
+  const clusterId = currentClusterId();
   const domains = await prisma.domain.findMany({
+    where: { clusterId },
     include: {
       _count: { select: { students: { where: { archivedAt: null } }, papers: true, questions: true } },
       // Same paper the assessment start picks for the domain (assessment.service.ts startAssessment).
@@ -24,10 +27,11 @@ domainsRouter.get('/', async (_req, res) => {
     orderBy: { name: 'asc' },
   });
   // One grouped query for every domain's eligible pool (no per-domain queries).
-  const questionCounts = await prisma.question.groupBy({ by: ['domainId', 'type'], where: { isActive: true, archivedAt: null }, _count: { _all: true } });
+  const questionCounts = await prisma.question.groupBy({ by: ['domainId', 'type'], where: { isActive: true, archivedAt: null, domain: { clusterId } }, _count: { _all: true } });
   // Assessment sessions per domain (via its papers), so the UI knows whether deletion is possible.
   const sessionCounts = await prisma.$queryRaw<{ domainId: string; n: bigint }[]>`
-    SELECT p."domainId", count(s.id) AS n FROM "AssessmentSession" s JOIN "QuestionPaper" p ON p.id = s."paperId" GROUP BY p."domainId"`;
+    SELECT p."domainId", count(s.id) AS n FROM "AssessmentSession" s JOIN "QuestionPaper" p ON p.id = s."paperId" JOIN "Domain" d ON d.id = p."domainId"
+    WHERE d."clusterId" = ${clusterId} GROUP BY p."domainId"`;
   // Readiness of each active paper with the shared rules (eligibility.ts), as the paper page and start use.
   const readiness = new Map<string, ReturnType<typeof shortfallsFor>>();
   for (const d of domains) {
@@ -53,7 +57,7 @@ domainsRouter.get('/', async (_req, res) => {
 });
 
 async function assertNameAvailable(name: string, exceptId?: string) {
-  const clash = await prisma.domain.findFirst({ where: { name: { equals: name, mode: 'insensitive' }, ...(exceptId ? { id: { not: exceptId } } : {}) } });
+  const clash = await prisma.domain.findFirst({ where: { clusterId: currentClusterId(), name: { equals: name, mode: 'insensitive' }, ...(exceptId ? { id: { not: exceptId } } : {}) } });
   if (clash) throw conflict(`A domain named "${clash.name}" already exists.`, { fieldErrors: { name: 'Already exists' } }, 'DOMAIN_EXISTS');
 }
 
@@ -63,12 +67,12 @@ domainsRouter.post('/', requireRole('ADMIN'), async (req, res) => {
   const slug = input.slug ?? slugify(input.name);
   if (!slug) throw unprocessable('Enter a name with letters or digits', { fieldErrors: { name: 'Needs letters or digits' } });
   await assertNameAvailable(input.name);
-  if (await prisma.domain.findUnique({ where: { slug } })) {
+  if (await findClusterDomain(slug)) {
     throw conflict(`The identifier "${slug}" is already used by another domain. Choose a different name or identifier.`, { fieldErrors: { slug: 'Already exists' } }, 'DOMAIN_EXISTS');
   }
   try {
     const d = await prisma.$transaction(async (tx) => {
-      const created = await tx.domain.create({ data: { name: input.name, slug, isActive: input.isActive } });
+      const created = await tx.domain.create({ data: { clusterId: currentClusterId(), name: input.name, slug, isActive: input.isActive } });
       await audit(req, { action: 'DOMAIN_CREATED', entityType: 'Domain', entityId: created.id, details: { slug, name: input.name } }, tx);
       return created;
     });
@@ -87,10 +91,10 @@ domainsRouter.post('/', requireRole('ADMIN'), async (req, res) => {
 domainsRouter.patch('/:slug', requireRole('ADMIN'), async (req, res) => {
   const { slug } = slugParam.parse(req.params);
   const input = domainUpdateSchema.parse(req.body);
-  const current = await prisma.domain.findUnique({ where: { slug } });
+  const current = await findClusterDomain(slug);
   if (!current) throw notFound('Domain not found');
   if (input.name !== undefined) await assertNameAvailable(input.name, current.id);
-  const d = await prisma.domain.update({ where: { slug }, data: input });
+  const d = await prisma.domain.update({ where: { id: current.id }, data: input });
   if (input.isActive !== undefined && input.isActive !== current.isActive) {
     await audit(req, { action: input.isActive ? 'DOMAIN_OPENED' : 'DOMAIN_CLOSED', entityType: 'Domain', entityId: d.id, details: { slug } });
   }
@@ -127,7 +131,7 @@ async function domainDeletionScope(domainId: string, tx: Tx = prisma) {
 
 domainsRouter.get('/:slug/delete-preview', requireRole('ADMIN'), async (req, res) => {
   const { slug } = slugParam.parse(req.params);
-  const d = await prisma.domain.findUnique({ where: { slug } });
+  const d = await findClusterDomain(slug);
   if (!d) throw notFound('Domain not found');
   res.json({ slug, name: d.name, ...(await domainDeletionScope(d.id)) });
 });
@@ -143,8 +147,8 @@ domainsRouter.delete('/:slug', requireRole('ADMIN'), async (req, res) => {
   z.object({ confirm: z.literal(BULK_DELETE_CONFIRMATION, { error: `Type ${BULK_DELETE_CONFIRMATION} to confirm` }) }).parse(req.body ?? {});
   const result = await prisma.$transaction(
     async (tx) => {
-      await tx.$queryRaw`SELECT id FROM "Domain" WHERE slug = ${slug} FOR UPDATE`;
-      const d = await tx.domain.findUnique({ where: { slug } });
+      await tx.$queryRaw`SELECT id FROM "Domain" WHERE slug = ${slug} AND "clusterId" = ${currentClusterId()} FOR UPDATE`;
+      const d = await findClusterDomain(slug, tx);
       if (!d) throw notFound('Domain not found');
       const scope = await domainDeletionScope(d.id, tx);
       if (scope.runningAssessments.length) {

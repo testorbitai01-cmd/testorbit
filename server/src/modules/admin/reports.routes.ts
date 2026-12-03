@@ -1,16 +1,20 @@
 import { Router } from 'express';
-import { EVALUATION_STATUS_LABELS, SESSION_STATUS_LABELS, reportQuerySchema, roundMarks, toCsv } from '@test-orbit/shared';
+import { EVALUATION_STATUS_LABELS, SESSION_STATUS_LABELS, deleteAllStudentsSchema, reportQuerySchema, roundMarks, toCsv } from '@test-orbit/shared';
 import type { z } from 'zod';
 import { audit } from '../../lib/audit.js';
+import { currentClusterId } from '../../lib/cluster.js';
 import { Prisma, num, prisma } from '../../lib/prisma.js';
+import { photoStorage } from '../../lib/storage.js';
 import { requireRole } from '../../middleware/auth.js';
+import { collegeWhere } from '../students/college.service.js';
+import { deleteAllRecordsPreview, purgeAllRecords } from './studentAdmin.service.js';
 import { studentSearchWhere } from './students.routes.js';
 
 export const reportsRouter = Router();
 
 const MAX_EXPORT_ROWS = 20_000;
 
-function reportWhere(q: z.output<typeof reportQuerySchema>): Prisma.AssessmentSessionWhereInput {
+async function reportWhere(q: z.output<typeof reportQuerySchema>): Promise<Prisma.AssessmentSessionWhereInput> {
   const startedAt: Prisma.DateTimeNullableFilter = {};
   if (q.from) startedAt.gte = new Date(`${q.from}T00:00:00.000Z`);
   if (q.to) startedAt.lte = new Date(`${q.to}T23:59:59.999Z`);
@@ -21,9 +25,10 @@ function reportWhere(q: z.output<typeof reportQuerySchema>): Prisma.AssessmentSe
     ...(q.evaluationStatus ? { evaluationStatus: q.evaluationStatus } : {}),
     student: {
       AND: [
+        { clusterId: currentClusterId() },
         studentSearchWhere(q.search),
         q.domain ? { domain: { slug: q.domain } } : {},
-        q.college ? { collegeName: { equals: q.college, mode: 'insensitive' } } : {},
+        await collegeWhere(q.college),
         q.department ? { department: { equals: q.department, mode: 'insensitive' } } : {},
         q.yearOfPassing ? { yearOfPassing: q.yearOfPassing } : {},
       ],
@@ -92,7 +97,7 @@ function toRow(s: ReportSession, w: { tab: number; general: number } | undefined
 
 reportsRouter.get('/', async (req, res) => {
   const q = reportQuerySchema.parse(req.query);
-  const where = reportWhere(q);
+  const where = await reportWhere(q);
   const [total, sessions, agg] = await Promise.all([
     prisma.assessmentSession.count({ where }),
     prisma.assessmentSession.findMany({ where, include: reportInclude, orderBy: { startedAt: 'desc' }, skip: (q.page - 1) * q.pageSize, take: q.pageSize }),
@@ -131,7 +136,7 @@ reportsRouter.get('/', async (req, res) => {
  */
 reportsRouter.get('/export.csv', requireRole('ADMIN'), async (req, res) => {
   const q = reportQuerySchema.parse(req.query);
-  const where = reportWhere(q);
+  const where = await reportWhere(q);
   const sessions = await prisma.assessmentSession.findMany({ where, include: reportInclude, orderBy: { startedAt: 'desc' }, take: MAX_EXPORT_ROWS });
   const warnings = await warningCounts(sessions.map((s) => s.id));
   const csv = buildReportCsv(sessions.map((s) => toRow(s, warnings.get(s.id))));
@@ -141,6 +146,26 @@ reportsRouter.get('/export.csv', requireRole('ADMIN'), async (req, res) => {
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="test-orbit-report-${stamp}.csv"`);
   res.send(String.fromCharCode(0xfeff) + csv); // UTF-8 BOM so Excel detects the encoding
+});
+
+/** Counts shown in the Reports "Delete all records" confirmation. */
+reportsRouter.get('/delete-all/preview', requireRole('ADMIN'), async (_req, res) => {
+  res.json(await deleteAllRecordsPreview(prisma));
+});
+
+/** Permanently delete every student and all assessment records (ADMIN only, typed confirmation). */
+reportsRouter.post('/delete-all', requireRole('ADMIN'), async (req, res) => {
+  deleteAllStudentsSchema.parse(req.body);
+  const result = await prisma.$transaction(
+    async (tx) => {
+      const r = await purgeAllRecords(tx);
+      await audit(req, { action: 'REPORT_RECORDS_DELETED', entityType: 'Report', details: r.removed }, tx);
+      return r;
+    },
+    { timeout: 120_000, maxWait: 10_000 },
+  );
+  await Promise.allSettled(result.photoKeys.map((k) => photoStorage.delete(k)));
+  res.json({ deleted: result.removed });
 });
 
 export function buildReportCsv(rows: ReturnType<typeof toRow>[]): string {

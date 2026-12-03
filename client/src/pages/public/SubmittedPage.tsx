@@ -2,39 +2,44 @@ import { useEffect } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Clock } from 'lucide-react';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
+import { useStudentPath } from '@/components/ClusterScope';
 import { Button } from '@/components/ui/Button';
 import { Card, CardBody, DescriptionList } from '@/components/ui/Card';
 import { ErrorState, LoadingState } from '@/components/ui/States';
 import { studentKeys } from '@/hooks/useStudent';
 import { ApiError, api } from '@/services/api';
+import { exitFullscreen } from '@/services/fullscreen';
 import { releaseMedia } from '@/services/media';
 import type { AssessmentView } from '@/types/api';
 import { fmtDateTime, fmtMarks } from '@/utils/format';
 
 export function SubmittedPage() {
   const { sessionId = '' } = useParams();
+  const to = useStudentPath();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const view = useQuery({ queryKey: ['assessment-final', sessionId], queryFn: () => api.get<AssessmentView>(`/assessment/${sessionId}`) });
 
   // The assessment is over: turn the camera and microphone off.
   useEffect(() => releaseMedia(), []);
+  // Submitted: the full-screen lock ends here.
+  useEffect(() => void exitFullscreen(), []);
 
   if (view.isLoading) return <LoadingState />;
   if (view.error) {
-    if (view.error instanceof ApiError && view.error.status === 401) return <Navigate to="/" replace />;
+    if (view.error instanceof ApiError && view.error.status === 401) return <Navigate to={to('/')} replace />;
     return <ErrorState error={view.error} onRetry={() => void view.refetch()} />;
   }
   const v = view.data!;
-  if (v.session.status === 'IN_PROGRESS') return <Navigate to={`/assessment/${sessionId}`} replace />;
-  if (v.session.status !== 'SUBMITTED' && v.session.status !== 'EXPIRED') return <Navigate to="/session-status" replace />;
+  if (v.session.status === 'IN_PROGRESS') return <Navigate to={to(`/assessment/${sessionId}`)} replace />;
+  if (v.session.status !== 'SUBMITTED' && v.session.status !== 'EXPIRED') return <Navigate to={to('/session-status')} replace />;
   const expired = v.session.status === 'EXPIRED';
   const s = v.summary;
 
   const signOut = async () => {
     await api.post('/students/sign-out').catch(() => undefined);
     qc.setQueryData(studentKeys.me, null);
-    navigate('/', { replace: true });
+    navigate(to('/'), { replace: true });
   };
 
   return (

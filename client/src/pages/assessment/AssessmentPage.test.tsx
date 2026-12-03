@@ -123,7 +123,7 @@ describe('Assessment page proctoring', () => {
     const alerts = await screen.findAllByText(/Tab switch detected/);
     expect(alerts.length).toBeGreaterThan(0);
     expect((await screen.findAllByText('Warning 1 of 1')).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/Final warning: if you switch tabs again/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Final warning: if you switch tabs or leave this window again/).length).toBeGreaterThan(0);
     // The question stays usable and autosave still works.
     await userEvent.click(screen.getByText('Four'));
     await waitFor(() => expect(bodies().some((b) => typeof b === 'string' && b.includes('"selectedOptionId":"o2"'))).toBe(true));

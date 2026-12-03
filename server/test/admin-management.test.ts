@@ -7,6 +7,7 @@ import {
   correctOptionId,
   createPaper,
   del,
+  domainKey,
   getView,
   newAgent,
   patch,
@@ -253,34 +254,90 @@ describe('students: delete', () => {
     expect((await getView(s.agent, s.sessionId)).session.status).toBe('IN_PROGRESS');
   });
 
-  it('delete all: previews the scope, requires typed confirmation, and touches only students', async () => {
+  it('delete all: previews the scope, requires typed confirmation, removes every student and touches only students', async () => {
     await registerStudent(newAgent()); // no history → deleted
     await registerStudent(newAgent()); // no history → deleted
-    await finishedStudent(); // history → archived
-    const active = await startedStudent(); // active → skipped
+    const finished = await finishedStudent(); // finished history → archived
+    const running = await startedStudent(); // in progress → deleted with that assessment
+    const flagged = await startedStudent(); // under review → deleted with that assessment
+    await prisma.assessmentSession.update({ where: { id: flagged.sessionId }, data: { status: 'FLAGGED_FOR_REVIEW' } });
     const counts = async () => ({
       papers: await prisma.questionPaper.count(),
       questions: await prisma.question.count(),
       domains: await prisma.domain.count(),
       admins: await prisma.adminUser.count(),
-      sessions: await prisma.assessmentSession.count(),
     });
     const before = await counts();
+    const finishedBefore = await prisma.assessmentSession.findUniqueOrThrow({ where: { id: finished.sessionId }, include: { answers: true } });
 
-    expect((await admin.get('/api/admin/students/delete-all/preview')).body).toEqual({ total: 4, toDelete: 2, toArchive: 1, skipped: 1 });
+    expect((await admin.get('/api/admin/students/delete-all/preview')).body).toEqual({ total: 5, toDelete: 2, toArchive: 1, toPurge: 2 });
     expect((await post(admin, '/api/admin/students/delete-all', {})).status).toBe(400);
     expect((await post(admin, '/api/admin/students/delete-all', { confirm: 'yes' })).status).toBe(400);
-    expect(await prisma.student.count({ where: { archivedAt: null } })).toBe(4);
+    expect(await prisma.student.count({ where: { archivedAt: null } })).toBe(5);
 
     const res = await post(admin, '/api/admin/students/delete-all', { confirm: 'DELETE' });
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ deleted: 2, archived: 1, skipped: 1 });
-    expect((await admin.get('/api/admin/students')).body.items.map((r: { id: string }) => r.id)).toEqual([active.studentId]);
-    expect(await counts()).toEqual(before); // papers, questions, domains, admins and sessions untouched
-    expect((await getView(active.agent, active.sessionId)).session.status).toBe('IN_PROGRESS');
+    expect(res.body).toEqual({ deleted: 2, archived: 1, purged: 2 });
+    expect((await admin.get('/api/admin/students')).body.items).toEqual([]);
+    expect(await counts()).toEqual(before); // papers, questions, domains and admins untouched
+    // Unfinished assessments are removed with their students…
+    for (const s of [running, flagged]) {
+      expect(await prisma.student.count({ where: { id: s.studentId } })).toBe(0);
+      expect(await prisma.assessmentSession.count({ where: { id: s.sessionId } })).toBe(0);
+    }
+    expect((await running.agent.get(`/api/assessment/${running.sessionId}`)).status).toBe(401);
+    // …while finished results are kept (archived).
+    expect(await prisma.assessmentSession.findUniqueOrThrow({ where: { id: finished.sessionId }, include: { answers: true } })).toEqual(finishedBefore);
     const log = await prisma.adminAuditLog.findFirstOrThrow({ where: { action: 'STUDENTS_BULK_DELETED' } });
-    expect(log.details).toEqual({ deleted: 2, archived: 1, skipped: 1 });
-    expect((await admin.get('/api/admin/dashboard')).body.cards.totalStudents).toBe(1);
+    expect(log.details).toEqual({ deleted: 2, archived: 1, purged: 2 });
+    expect((await admin.get('/api/admin/dashboard')).body.cards.totalStudents).toBe(0);
+  });
+});
+
+describe('reports: delete all records after export', () => {
+  it('permanently deletes every student (archived too) with all assessment records, keeping domains, questions, papers, admins and audit logs', async () => {
+    const admin = await adminAgent();
+    await seedQuestions('ai-ml', { A: { mcq: 3 } });
+    await createPaper('ai-ml', { A: 1 });
+    await registerStudent(newAgent()); // no history
+    await finishedStudent();
+    const archived = await finishedStudent();
+    await del(admin, `/api/admin/students/${archived.studentId}`); // archived earlier: still in reports
+    const running = await startedStudent();
+    const counts = async () => ({
+      papers: await prisma.questionPaper.count(),
+      questions: await prisma.question.count(),
+      domains: await prisma.domain.count(),
+      admins: await prisma.adminUser.count(),
+    });
+    const before = await counts();
+    const auditBefore = await prisma.adminAuditLog.count();
+
+    expect((await admin.get('/api/admin/reports/delete-all/preview')).body).toEqual({ students: 4, archivedStudents: 1, assessments: 3, running: 1 });
+    expect((await post(admin, '/api/admin/reports/delete-all', {})).status).toBe(400);
+    expect((await post(admin, '/api/admin/reports/delete-all', { confirm: 'delete' })).status).toBe(400);
+    expect(await prisma.student.count()).toBe(4);
+
+    const res = await post(admin, '/api/admin/reports/delete-all', { confirm: 'DELETE' });
+    expect(res.status).toBe(200);
+    expect(res.body.deleted).toMatchObject({ students: 4, assessments: 3 });
+    expect(await prisma.student.count()).toBe(0);
+    for (const table of [prisma.assessmentSession, prisma.sessionQuestion, prisma.studentAnswer, prisma.proctoringEvent, prisma.reentryRequest, prisma.educationRecord, prisma.studentAuthSession, prisma.identityPhoto] as unknown as { count: () => Promise<number> }[]) {
+      expect(await table.count()).toBe(0);
+    }
+    expect((await admin.get('/api/admin/reports')).body.total).toBe(0);
+    expect(await counts()).toEqual(before);
+    expect(await prisma.adminAuditLog.count()).toBe(auditBefore + 1); // earlier audit entries kept
+    expect((await prisma.adminAuditLog.findFirstOrThrow({ where: { action: 'REPORT_RECORDS_DELETED' } })).details).toMatchObject({ students: 4, assessments: 3 });
+    expect((await running.agent.get(`/api/assessment/${running.sessionId}`)).status).toBe(401);
+  });
+
+  it('is ADMIN-only', async () => {
+    const reviewer = await adminAgent('REVIEWER');
+    await registerStudent(newAgent());
+    expect((await reviewer.get('/api/admin/reports/delete-all/preview')).status).toBe(403);
+    expect((await post(reviewer, '/api/admin/reports/delete-all', { confirm: 'DELETE' })).status).toBe(403);
+    expect(await prisma.student.count()).toBe(1);
   });
 });
 
@@ -959,7 +1016,7 @@ describe('paper readiness agrees with the assessment start', () => {
   });
 
   it('dashboard and start apply the same eligibility rules (inactive, archived, other-domain and broken MCQs excluded)', async () => {
-    const domain = await prisma.domain.findUniqueOrThrow({ where: { slug: 'ai-ml' } });
+    const domain = await prisma.domain.findUniqueOrThrow({ where: domainKey('ai-ml') });
     const [inactive, archived] = await seedQuestions('ai-ml', { A: { mcq: 2 } });
     await prisma.question.update({ where: { id: inactive }, data: { isActive: false } });
     await prisma.question.update({ where: { id: archived }, data: { archivedAt: new Date() } });

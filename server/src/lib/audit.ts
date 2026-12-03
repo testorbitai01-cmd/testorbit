@@ -1,4 +1,5 @@
 import type { Request } from 'express';
+import { currentClusterId } from './cluster.js';
 import { Prisma, prisma, type Tx } from './prisma.js';
 import { clientIp, clientUa } from './sessions.js';
 
@@ -7,6 +8,8 @@ export interface AuditEntry {
   entityType: string;
   entityId?: string | null;
   details?: Prisma.InputJsonValue;
+  /** Log into this cluster instead of the request's (e.g. a cluster that was just created). */
+  clusterId?: string;
 }
 
 /**
@@ -24,6 +27,8 @@ export async function audit(req: Request, entry: AuditEntry, tx: Tx = prisma): P
       details: entry.details ?? Prisma.JsonNull,
       ipAddress: clientIp(req),
       userAgent: clientUa(req),
+      // Account-level routes (sign-in, password change) run outside any cluster.
+      clusterId: entry.clusterId ?? req.cluster?.id ?? null,
     },
   });
 }
@@ -37,6 +42,7 @@ export async function auditSystem(entry: AuditEntry, tx: Tx = prisma): Promise<v
       entityType: entry.entityType,
       entityId: entry.entityId ?? null,
       details: entry.details ?? Prisma.JsonNull,
+      clusterId: currentClusterId(),
     },
   });
 }

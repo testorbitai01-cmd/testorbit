@@ -56,26 +56,48 @@ describe('proctoring warning policy', () => {
     expect((await agent.get(`/api/assessment/${sessionId}`)).body.questions).toBeUndefined();
   });
 
-  it('general events: warning 1, warning 2, then the third terminates', async () => {
+  it('general events (camera / microphone): warning 1, warning 2, then the third terminates', async () => {
     const { agent, sessionId } = await startedStudent();
     expect((await event(agent, sessionId, 'CAMERA_DISCONNECTED')).body).toMatchObject({ action: 'WARNING', warningNumber: 1, maxWarnings: 2, ruleGroup: 'GENERAL' });
     expect((await event(agent, sessionId, 'MICROPHONE_DISCONNECTED')).body).toMatchObject({ action: 'WARNING', warningNumber: 2, maxWarnings: 2 });
-    expect((await event(agent, sessionId, 'WINDOW_BLUR')).body).toMatchObject({ action: 'TERMINATED', status: 'FLAGGED_FOR_REVIEW' });
-    expect((await prisma.assessmentSession.findUniqueOrThrow({ where: { id: sessionId } })).terminationReason).toMatch(/Proctoring warning limit exceeded \(Assessment window lost focus\)/);
+    expect((await event(agent, sessionId, 'CAMERA_DISCONNECTED')).body).toMatchObject({ action: 'TERMINATED', status: 'FLAGGED_FOR_REVIEW' });
+    expect((await prisma.assessmentSession.findUniqueOrThrow({ where: { id: sessionId } })).terminationReason).toMatch(/Proctoring warning limit exceeded \(Camera disconnected\)/);
   });
 
-  it('keeps tab-switch and general counters separate', async () => {
+  it('switching tabs and leaving the window share one tab-switch count: one warning, then the session ends', async () => {
+    const { agent, sessionId } = await startedStudent();
+    expect((await event(agent, sessionId, 'WINDOW_BLUR')).body).toMatchObject({ action: 'WARNING', warningNumber: 1, maxWarnings: 1, ruleGroup: 'TAB_SWITCH' });
+    expect((await event(agent, sessionId, 'TAB_HIDDEN')).body).toMatchObject({ action: 'TERMINATED', status: 'FLAGGED_FOR_REVIEW' });
+    expect((await prisma.assessmentSession.findUniqueOrThrow({ where: { id: sessionId } })).terminationReason).toMatch(/Tab-switch limit exceeded \(Tab switch detected\)/);
+  });
+
+  it('keeps the tab-switch, general and multiple-faces counters separate', async () => {
     const { agent, sessionId } = await startedStudent();
     expect((await event(agent, sessionId, 'TAB_HIDDEN')).body.warningNumber).toBe(1);
-    expect((await event(agent, sessionId, 'WINDOW_BLUR')).body.warningNumber).toBe(1);
-    expect((await event(agent, sessionId, 'CAMERA_DISCONNECTED')).body.warningNumber).toBe(2);
+    expect((await event(agent, sessionId, 'CAMERA_DISCONNECTED')).body.warningNumber).toBe(1);
+    expect((await eventWith(agent, sessionId, 'MULTIPLE_FACES_DETECTED', { faceCount: 2 })).body).toMatchObject({ action: 'WARNING', warningNumber: 1, maxWarnings: 1 });
+    expect((await event(agent, sessionId, 'MICROPHONE_DISCONNECTED')).body.warningNumber).toBe(2);
     expect((await prisma.assessmentSession.findUniqueOrThrow({ where: { id: sessionId } })).status).toBe('IN_PROGRESS');
   });
 
-  it('records face/speech detections as warnings that never terminate (WARN_ONLY by default)', async () => {
+  it('multiple faces: one warning, the second detection ends the session and sends it for review', async () => {
+    const { agent, sessionId } = await startedStudent();
+    const first = await eventWith(agent, sessionId, 'MULTIPLE_FACES_DETECTED', { faceCount: 2, durationMs: 3000 });
+    expect(first.body).toMatchObject({ action: 'WARNING', warningNumber: 1, maxWarnings: 1, ruleGroup: 'ONE_WARNING', status: 'IN_PROGRESS' });
+    // Other detections only warn and do not count towards it.
+    expect((await eventWith(agent, sessionId, 'FACE_NOT_VISIBLE', { durationMs: 9000 })).body).toMatchObject({ action: 'WARNING', ruleGroup: 'WARN_ONLY' });
+    await prisma.proctoringEvent.updateMany({ where: { sessionId }, data: { createdAt: new Date(Date.now() - 120_000) } }); // past the detection cooldown
+    const second = await eventWith(agent, sessionId, 'MULTIPLE_FACES_DETECTED', { faceCount: 3, durationMs: 3000 });
+    expect(second.body).toMatchObject({ action: 'TERMINATED', status: 'FLAGGED_FOR_REVIEW' });
+    const s = await prisma.assessmentSession.findUniqueOrThrow({ where: { id: sessionId } });
+    expect(s.terminationReason).toMatch(/Repeated after a warning \(Multiple people detected\)/);
+    expect(await prisma.reentryRequest.findFirstOrThrow({ where: { sessionId } })).toMatchObject({ status: 'PENDING', trigger: 'POLICY_TERMINATION' });
+  });
+
+  it('records face-not-visible and speech detections as warnings that never terminate (WARN_ONLY by default)', async () => {
     const { agent, sessionId } = await startedStudent();
     for (let round = 0; round < 4; round++) {
-      for (const type of ['MULTIPLE_FACES_DETECTED', 'FACE_NOT_VISIBLE', 'SPEECH_DETECTED']) {
+      for (const type of ['FACE_NOT_VISIBLE', 'SPEECH_DETECTED']) {
         const r = await eventWith(agent, sessionId, type, { durationMs: 3000, confidence: 0.82, faceCount: 2 });
         expect(r.body, type).toMatchObject({ action: 'WARNING', ruleGroup: 'WARN_ONLY', maxWarnings: null, eventCount: round + 1, status: 'IN_PROGRESS' });
       }

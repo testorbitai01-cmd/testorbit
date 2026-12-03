@@ -1,4 +1,4 @@
-import { Suspense, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   BarChart3,
@@ -7,6 +7,7 @@ import {
   FileStack,
   Gauge,
   Globe2,
+  Layers,
   LogOut,
   Menu,
   ScrollText,
@@ -20,11 +21,15 @@ import type { AdminRole } from '@test-orbit/shared';
 import { Logo } from '@/components/Logo';
 import { LoadingState, ErrorState } from '@/components/ui/States';
 import { useAdminMe } from '@/hooks/useAdmin';
+import { useClusters } from '@/hooks/useClusters';
 import { ChangePasswordCard } from '@/pages/admin/ChangePassword';
+import { ClusterSwitcher } from './ClusterSwitcher';
 import { api } from '@/services/api';
+import { getAdminCluster, setAdminCluster } from '@/services/cluster';
 import { cn } from '@/utils/format';
 
 const NAV: { to: string; label: string; icon: typeof Gauge; roles?: AdminRole[] }[] = [
+  { to: '/admin/clusters', label: 'Clusters', icon: Layers },
   { to: '/admin/dashboard', label: 'Dashboard', icon: Gauge },
   { to: '/admin/students', label: 'Students', icon: Users },
   { to: '/admin/assessments', label: 'Assessments', icon: ClipboardList },
@@ -43,6 +48,29 @@ export function AdminLayout() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [cluster, setCluster] = useState(getAdminCluster);
+  const clusters = useClusters();
+  const clusterList = clusters.data?.items;
+
+  /** Every page below works inside the selected cluster: drop cached data and show its dashboard. */
+  const switchCluster = (slug: string, to = '/admin/dashboard') => {
+    setAdminCluster(slug);
+    setCluster(slug);
+    qc.removeQueries({ predicate: (q) => q.queryKey[0] === 'admin' && q.queryKey[1] !== 'me' });
+    setMobileOpen(false);
+    navigate(to);
+  };
+  // A remembered cluster that was deleted (or never existed here): fall back to the default one.
+  useEffect(() => {
+    if (clusterList && !clusterList.some((c) => c.slug === cluster)) {
+      const fallback = clusterList.find((c) => c.isDefault)?.slug ?? clusterList[0]?.slug;
+      if (fallback) {
+        setAdminCluster(fallback);
+        setCluster(fallback);
+        qc.removeQueries({ predicate: (q) => q.queryKey[0] === 'admin' && q.queryKey[1] !== 'me' });
+      }
+    }
+  }, [clusterList, cluster, qc]);
 
   if (isLoading) return <LoadingState />;
   if (error) return <ErrorState error={error} onRetry={() => void refetch()} />;
@@ -68,25 +96,28 @@ export function AdminLayout() {
       <div className="flex h-16 items-center px-5">
         <Logo inverted />
       </div>
-      <ul className="flex-1 space-y-0.5 overflow-y-auto px-3 py-2">
-        {nav.map((n) => (
-          <li key={n.to}>
-            <NavLink
-              to={n.to}
-              onClick={() => setMobileOpen(false)}
-              className={({ isActive }) =>
-                cn(
-                  'flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors',
-                  isActive ? 'bg-brand-600 text-white' : 'text-white/70 hover:bg-white/5 hover:text-white',
-                )
-              }
-            >
-              <n.icon className="size-4" />
-              {n.label}
-            </NavLink>
-          </li>
-        ))}
-      </ul>
+      <div className="flex-1 overflow-y-auto">
+        <ul className="space-y-0.5 px-3 py-2">
+          {nav.map((n) => (
+            <li key={n.to}>
+              <NavLink
+                to={n.to}
+                onClick={() => setMobileOpen(false)}
+                className={({ isActive }) =>
+                  cn(
+                    'flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors',
+                    isActive ? 'bg-brand-600 text-white' : 'text-white/70 hover:bg-white/5 hover:text-white',
+                  )
+                }
+              >
+                <n.icon className="size-4" />
+                {n.label}
+              </NavLink>
+            </li>
+          ))}
+        </ul>
+        <ClusterSwitcher value={cluster} options={clusterList ?? [{ slug: cluster, name: cluster }]} onChange={(slug) => switchCluster(slug)} />
+      </div>
       <div className="border-t border-white/10 p-4">
         <p className="truncate text-sm font-medium text-white">{admin.name}</p>
         <p className="truncate text-xs text-white/50">
@@ -122,7 +153,10 @@ export function AdminLayout() {
         </header>
         <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           <Suspense fallback={<LoadingState />}>
-            <Outlet context={admin} />
+            {/* Remount pages on a cluster switch so no state from the previous cluster survives. */}
+            <div key={cluster}>
+              <Outlet context={{ ...admin, cluster, switchCluster }} />
+            </div>
           </Suspense>
         </main>
       </div>

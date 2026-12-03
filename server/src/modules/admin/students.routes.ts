@@ -1,11 +1,13 @@
 import { Router } from 'express';
-import { BULK_DELETE_CONFIRMATION, deleteAllStudentsSchema, registrationSchema, studentListQuerySchema } from '@test-orbit/shared';
+import { BULK_DELETE_CONFIRMATION, collegeMergeSchema, deleteAllStudentsSchema, registrationSchema, studentListQuerySchema } from '@test-orbit/shared';
 import { z } from 'zod';
 import { audit } from '../../lib/audit.js';
+import { currentClusterId } from '../../lib/cluster.js';
 import { notFound } from '../../lib/errors.js';
 import { Prisma, num, prisma } from '../../lib/prisma.js';
 import { photoStorage } from '../../lib/storage.js';
 import { requireRole } from '../../middleware/auth.js';
+import { collegeGroups, collegeWhere } from '../students/college.service.js';
 import { buildSessionDetail } from './sessionDetail.js';
 import { deleteAllPreview, purgeStudent, removeAllStudents, removeStudent, updateStudentByAdmin } from './studentAdmin.service.js';
 
@@ -36,10 +38,10 @@ adminStudentsRouter.get('/', async (req, res) => {
   const q = studentListQuerySchema.parse(req.query);
   const where: Prisma.StudentWhereInput = {
     AND: [
-      { archivedAt: null },
+      { archivedAt: null, clusterId: currentClusterId() },
       studentSearchWhere(q.search),
       q.domain ? { domain: { slug: q.domain } } : {},
-      q.college ? { collegeName: { equals: q.college, mode: 'insensitive' } } : {},
+      await collegeWhere(q.college),
       q.department ? { department: { equals: q.department, mode: 'insensitive' } } : {},
       q.yearOfPassing ? { yearOfPassing: q.yearOfPassing } : {},
       q.status === 'NOT_STARTED' ? { sessions: { none: {} } } : q.status ? { sessions: { some: { status: q.status } } } : {},
@@ -60,17 +62,37 @@ adminStudentsRouter.get('/', async (req, res) => {
 
 /** Distinct values for filter dropdowns. */
 adminStudentsRouter.get('/filters', async (_req, res) => {
-  const where = { archivedAt: null };
+  const where = { archivedAt: null, clusterId: currentClusterId() };
   const [colleges, departments, years] = await Promise.all([
-    prisma.student.findMany({ where, distinct: ['collegeName'], select: { collegeName: true }, orderBy: { collegeName: 'asc' }, take: 500 }),
+    // One entry per college, whatever capitals or spacing students typed (college.service.ts).
+    collegeGroups(where),
     prisma.student.findMany({ where, distinct: ['department'], select: { department: true }, orderBy: { department: 'asc' }, take: 500 }),
     prisma.student.findMany({ where, distinct: ['yearOfPassing'], select: { yearOfPassing: true }, orderBy: { yearOfPassing: 'desc' } }),
   ]);
   res.json({
-    colleges: colleges.map((c) => c.collegeName),
+    colleges: colleges.map((c) => c.name),
     departments: departments.map((d) => d.department),
     years: years.map((y) => y.yearOfPassing),
   });
+});
+
+/** Every college name in the cluster (archived students included), grouped, with each stored spelling — for "Merge college names". */
+adminStudentsRouter.get('/colleges', requireRole('ADMIN'), async (_req, res) => {
+  res.json({ items: await collegeGroups() });
+});
+
+/**
+ * Replace several spellings of one college with a single name, for every student of the current
+ * cluster (archived ones too, so reports stay consistent). Only the college name changes.
+ */
+adminStudentsRouter.post('/colleges/merge', requireRole('ADMIN'), async (req, res) => {
+  const input = collegeMergeSchema.parse(req.body);
+  const updated = await prisma.$transaction(async (tx) => {
+    const r = await tx.student.updateMany({ where: { clusterId: currentClusterId(), collegeName: { in: input.from } }, data: { collegeName: input.into } });
+    await audit(req, { action: 'COLLEGE_NAMES_MERGED', entityType: 'Student', details: { from: input.from, into: input.into, students: r.count } }, tx);
+    return r.count;
+  });
+  res.json({ into: input.into, students: updated });
 });
 
 /** Counts shown in the "Delete all students" confirmation. */
@@ -78,19 +100,19 @@ adminStudentsRouter.get('/delete-all/preview', requireRole('ADMIN'), async (_req
   res.json(await deleteAllPreview(prisma));
 });
 
-/** Delete every student (ADMIN only, typed confirmation). Students with history are archived; active assessments are skipped. */
+/** Delete every student (ADMIN only, typed confirmation). Finished history is archived; unfinished assessments are deleted with the student. */
 adminStudentsRouter.post('/delete-all', requireRole('ADMIN'), async (req, res) => {
   deleteAllStudentsSchema.parse(req.body);
   const result = await prisma.$transaction(
     async (tx) => {
       const r = await removeAllStudents(tx);
-      await audit(req, { action: 'STUDENTS_BULK_DELETED', entityType: 'Student', details: { deleted: r.deleted, archived: r.archived, skipped: r.skipped } }, tx);
+      await audit(req, { action: 'STUDENTS_BULK_DELETED', entityType: 'Student', details: { deleted: r.deleted, archived: r.archived, purged: r.purged } }, tx);
       return r;
     },
     { timeout: 60_000, maxWait: 10_000 },
   );
   await deletePhotoFiles(result.photoKeys);
-  res.json({ deleted: result.deleted, archived: result.archived, skipped: result.skipped });
+  res.json({ deleted: result.deleted, archived: result.archived, purged: result.purged });
 });
 
 adminStudentsRouter.get('/:studentId', async (req, res) => {

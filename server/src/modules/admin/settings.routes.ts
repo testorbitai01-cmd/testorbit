@@ -2,10 +2,11 @@ import { Router } from 'express';
 import { createAdminSchema, paperDefaultsSchema, passwordPolicy, settingsSchema, ADMIN_ROLES } from '@test-orbit/shared';
 import { z } from 'zod';
 import { audit } from '../../lib/audit.js';
+import { currentClusterId } from '../../lib/cluster.js';
 import { badRequest, conflict, notFound } from '../../lib/errors.js';
 import { hashPassword } from '../../lib/password.js';
 import { prisma } from '../../lib/prisma.js';
-import { getSettings, lockAndReadSettings, saveSettings } from '../../lib/settings.js';
+import { getSettings, lockAndReadSettings, saveSettings, settingsKey } from '../../lib/settings.js';
 import { photoStorage } from '../../lib/storage.js';
 
 export const settingsRouter = Router();
@@ -21,7 +22,7 @@ settingsRouter.put('/', async (req, res) => {
     // Question Paper Defaults have their own endpoint; this save never overwrites them.
     const next = { ...parsed, paperDefaults: previous.paperDefaults };
     await saveSettings(next, req.admin!.id, tx);
-    await audit(req, { action: 'SETTINGS_UPDATED', entityType: 'SystemSetting', entityId: 'app', details: { previous, next } }, tx);
+    await audit(req, { action: 'SETTINGS_UPDATED', entityType: 'SystemSetting', entityId: settingsKey(currentClusterId()), details: { previous, next } }, tx);
   });
   res.json({ settings: await getSettings() });
 });
@@ -37,7 +38,7 @@ settingsRouter.put('/paper-defaults', async (req, res) => {
   const saved = await prisma.$transaction(async (tx) => {
     const current = await lockAndReadSettings(tx);
     await saveSettings({ ...current, paperDefaults: next }, req.admin!.id, tx);
-    await audit(req, { action: 'PAPER_DEFAULTS_UPDATED', entityType: 'SystemSetting', entityId: 'app', details: { previous: current.paperDefaults, next } }, tx);
+    await audit(req, { action: 'PAPER_DEFAULTS_UPDATED', entityType: 'SystemSetting', entityId: settingsKey(currentClusterId()), details: { previous: current.paperDefaults, next } }, tx);
     return next;
   });
   res.json({ paperDefaults: saved });

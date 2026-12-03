@@ -23,6 +23,9 @@ if (fs.existsSync(envFile) && process.env.NODE_ENV !== 'test') {
   process.loadEnvFile(envFile);
 }
 
+/** An optional setting; an empty value (e.g. `JUDGE0_URL=` copied from .env.example) counts as not set. */
+const optional = <T extends z.ZodType>(schema: T) => z.preprocess((v) => (v === '' ? undefined : v), schema.optional());
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
@@ -34,6 +37,14 @@ const envSchema = z.object({
   SESSION_SECRET: z.string().min(32, 'SESSION_SECRET must be at least 32 characters'),
   PHOTO_STORAGE_DRIVER: z.enum(['local', 'disabled']).default('local'),
   PHOTO_STORAGE_DIR: z.string().default('./storage/identity-photos'),
+  // Code runner (Judge0). Without JUDGE0_URL coding answers are marked by a reviewer only.
+  JUDGE0_URL: optional(z.url()),
+  /** RapidAPI-hosted Judge0: the subscription key (sent as X-RapidAPI-Key). */
+  JUDGE0_RAPIDAPI_KEY: optional(z.string().min(10)),
+  /** RapidAPI host header; defaults to the host of JUDGE0_URL. */
+  JUDGE0_RAPIDAPI_HOST: optional(z.string()),
+  /** Self-hosted Judge0 with AUTHN_TOKEN set (sent as X-Auth-Token). */
+  JUDGE0_AUTH_TOKEN: optional(z.string()),
 });
 
 const parsed = envSchema.safeParse(process.env);

@@ -1,4 +1,4 @@
-import { CSRF_HEADER, DEFAULT_SETTINGS, DOMAINS, type RegistrationInput, type SectionKey } from '@test-orbit/shared';
+import { CSRF_HEADER, DEFAULT_CLUSTER_ID, DEFAULT_SETTINGS, DOMAINS, type RegistrationInput, type SectionKey } from '@test-orbit/shared';
 import supertest from 'supertest';
 import TestAgent from 'supertest/lib/agent.js';
 import { createApp } from '../src/app.js';
@@ -40,17 +40,25 @@ const TABLES = [
   'Domain',
 ];
 
+/** Settings row of the default cluster (where every test runs unless it names another cluster). */
+export const DEFAULT_SETTINGS_KEY = `cluster:${DEFAULT_CLUSTER_ID}`;
+
+/** The domain `slug` of a cluster (the default cluster unless named). */
+export const domainKey = (slug: string, clusterId = DEFAULT_CLUSTER_ID) => ({ clusterId_slug: { clusterId, slug } });
+
 export async function resetDb() {
   await prisma.$executeRawUnsafe(`TRUNCATE ${TABLES.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY CASCADE`);
+  // Only the default cluster (created by the clusters migration) survives between tests.
+  await prisma.cluster.deleteMany({ where: { id: { not: DEFAULT_CLUSTER_ID } } });
   for (const d of DOMAINS) await prisma.domain.create({ data: { slug: d.slug, name: d.name } });
-  await prisma.systemSetting.create({ data: { key: 'app', value: DEFAULT_SETTINGS } });
+  await prisma.systemSetting.create({ data: { key: DEFAULT_SETTINGS_KEY, value: DEFAULT_SETTINGS } });
   clearSettingsCache();
 }
 
 export async function updateSettings(patchFn: (s: typeof DEFAULT_SETTINGS) => void) {
   const s = structuredClone(DEFAULT_SETTINGS);
   patchFn(s);
-  await prisma.systemSetting.update({ where: { key: 'app' }, data: { value: s } });
+  await prisma.systemSetting.update({ where: { key: DEFAULT_SETTINGS_KEY }, data: { value: s } });
   clearSettingsCache();
 }
 
@@ -119,9 +127,9 @@ export async function adminAgent(role: 'ADMIN' | 'REVIEWER' = 'ADMIN', email = r
 export async function seedQuestions(
   domainSlug: string,
   perSection: Partial<Record<SectionKey, { mcq?: number; coding?: number }>>,
-  opts: { marks?: number; negativeMarks?: number } = {},
+  opts: { marks?: number; negativeMarks?: number; clusterId?: string } = {},
 ) {
-  const domain = await prisma.domain.findUniqueOrThrow({ where: { slug: domainSlug } });
+  const domain = await prisma.domain.findUniqueOrThrow({ where: domainKey(domainSlug, opts.clusterId) });
   const ids: string[] = [];
   for (const [section, counts] of Object.entries(perSection) as [SectionKey, { mcq?: number; coding?: number }][]) {
     for (let i = 0; i < (counts.mcq ?? 0); i++) {
@@ -163,9 +171,9 @@ export async function seedQuestions(
 export async function createPaper(
   domainSlug: string,
   counts: Record<SectionKey, number>,
-  opts: { active?: boolean; negativeMarkingEnabled?: boolean; shuffleOptions?: boolean; durationMinutes?: number; name?: string } = {},
+  opts: { active?: boolean; negativeMarkingEnabled?: boolean; shuffleOptions?: boolean; durationMinutes?: number; name?: string; clusterId?: string } = {},
 ) {
-  const domain = await prisma.domain.findUniqueOrThrow({ where: { slug: domainSlug } });
+  const domain = await prisma.domain.findUniqueOrThrow({ where: domainKey(domainSlug, opts.clusterId) });
   return prisma.questionPaper.create({
     data: {
       name: opts.name ?? `${domainSlug} paper`,

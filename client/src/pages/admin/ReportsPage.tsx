@@ -1,16 +1,27 @@
-import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Download, Search } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Download, Search, Trash2 } from 'lucide-react';
 import { useNavigate, useOutletContext } from 'react-router-dom';
-import { EVALUATION_STATUSES, EVALUATION_STATUS_LABELS, SESSION_STATUSES, SESSION_STATUS_LABELS, type EvaluationStatus, type SessionStatus } from '@test-orbit/shared';
+import {
+  BULK_DELETE_CONFIRMATION,
+  EVALUATION_STATUSES,
+  EVALUATION_STATUS_LABELS,
+  SESSION_STATUSES,
+  SESSION_STATUS_LABELS,
+  type EvaluationStatus,
+  type SessionStatus,
+} from '@test-orbit/shared';
 import { EvaluationBadge, SessionStatusBadge } from '@/components/ui/Badge';
+import { Button } from '@/components/ui/Button';
 import { Card, PageHeader, StatCard } from '@/components/ui/Card';
-import { Input, Select } from '@/components/ui/Form';
-import { EmptyState, ErrorState, LoadingState } from '@/components/ui/States';
+import { Dialog } from '@/components/ui/Dialog';
+import { Field, Input, Select } from '@/components/ui/Form';
+import { Alert, EmptyState, ErrorState, LoadingState } from '@/components/ui/States';
 import { DataTable, Pagination } from '@/components/ui/Table';
+import { useToast } from '@/components/ui/Toast';
 import { useAdminList, useDebounced } from '@/hooks/useAdmin';
 import { useAdminDomains } from '@/hooks/useDomains';
-import { api, buildUrl } from '@/services/api';
+import { api, buildUrl, errorMessage } from '@/services/api';
 import type { AdminUser, Paged, PaperRecord } from '@/types/api';
 import { fmtDateTime, fmtMarks } from '@/utils/format';
 import { useStudentFilters } from './StudentsPage';
@@ -60,6 +71,8 @@ export function ReportsPage() {
     setPage(1);
   };
   const s = list.data?.summary;
+  const qc = useQueryClient();
+  const [deleteAllOpen, setDeleteAllOpen] = useState(false);
 
   return (
     <>
@@ -68,11 +81,23 @@ export function ReportsPage() {
         description="Results per assessment session. CSV exports exclude personal email, location, answers, answer keys and photos, and every export is audit-logged."
         actions={
           admin.role === 'ADMIN' && (
-            <a href={buildUrl('/admin/reports/export.csv', params)} className="inline-flex h-10 items-center gap-2 rounded-lg bg-brand-600 px-4 text-sm font-medium text-white hover:bg-brand-700" download>
-              <Download className="size-4" /> Export CSV
-            </a>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="secondary" className="border-red-200 text-red-700 hover:border-red-300 hover:bg-red-50" icon={<Trash2 className="size-4" />} onClick={() => setDeleteAllOpen(true)}>
+                Delete all records
+              </Button>
+              <a href={buildUrl('/admin/reports/export.csv', params)} className="inline-flex h-10 items-center gap-2 rounded-lg bg-brand-600 px-4 text-sm font-medium text-white hover:bg-brand-700" download>
+                <Download className="size-4" /> Export CSV
+              </a>
+            </div>
           )
         }
+      />
+      <DeleteAllRecordsDialog
+        open={deleteAllOpen}
+        onClose={() => setDeleteAllOpen(false)}
+        onDone={() => {
+          for (const key of ['reports', 'students', 'student-filters', 'dashboard', 'assessments', 'reentry', 'domains', 'papers']) void qc.invalidateQueries({ queryKey: ['admin', key] });
+        }}
       />
       {s && (
         <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -152,5 +177,72 @@ export function ReportsPage() {
         )}
       </Card>
     </>
+  );
+}
+
+/** Permanently delete every student and all assessment records, e.g. after exporting the report. */
+function DeleteAllRecordsDialog({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: () => void }) {
+  const toast = useToast();
+  const [typed, setTyped] = useState('');
+  useEffect(() => {
+    if (open) setTyped('');
+  }, [open]);
+  const preview = useQuery({
+    queryKey: ['admin', 'reports', 'delete-all-preview'],
+    queryFn: () => api.get<{ students: number; archivedStudents: number; assessments: number; running: number }>('/admin/reports/delete-all/preview'),
+    enabled: open,
+    gcTime: 0,
+  });
+  const run = useMutation({
+    mutationFn: () => api.post<{ deleted: { students: number; assessments: number } }>('/admin/reports/delete-all', { confirm: typed }),
+    onSuccess: (r) => {
+      toast.success('All records deleted', `${r.deleted.students} student(s) and ${r.deleted.assessments} assessment record(s) removed.`);
+      onDone();
+      onClose();
+    },
+    onError: (e) => toast.error('Could not delete records', errorMessage(e)),
+  });
+  const p = preview.data;
+  const empty = p ? p.students === 0 && p.assessments === 0 : false;
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      title="Delete all records"
+      description="Export the CSV first. This permanently deletes every student and every assessment record. Domains, questions, papers, admin accounts and audit logs are not affected."
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose} disabled={run.isPending}>
+            Cancel
+          </Button>
+          <Button variant="danger" onClick={() => run.mutate()} loading={run.isPending} disabled={!p || empty || typed !== BULK_DELETE_CONFIRMATION}>
+            Delete all records
+          </Button>
+        </>
+      }
+    >
+      {preview.isLoading ? (
+        <LoadingState />
+      ) : preview.error ? (
+        <ErrorState error={preview.error} />
+      ) : p && empty ? (
+        <Alert tone="info">There are no records to delete.</Alert>
+      ) : p ? (
+        <div className="space-y-4 text-sm">
+          <Alert tone="danger" title="This cannot be undone">
+            <ul className="list-disc space-y-0.5 pl-5">
+              <li>
+                {p.students} student(s){p.archivedStudents > 0 ? ` (including ${p.archivedStudents} previously deleted/archived)` : ''}
+              </li>
+              <li>{p.assessments} assessment record(s) with their answers, marks and proctoring events</li>
+              {p.running > 0 && <li>{p.running} assessment(s) still in progress will be ended and deleted.</li>}
+            </ul>
+          </Alert>
+          <Field label={`Type ${BULK_DELETE_CONFIRMATION} to confirm`} required>
+            {({ id }) => <Input id={id} autoComplete="off" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder={BULK_DELETE_CONFIRMATION} />}
+          </Field>
+        </div>
+      ) : null}
+    </Dialog>
   );
 }

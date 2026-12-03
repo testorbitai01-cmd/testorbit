@@ -331,5 +331,5 @@ describe('Question bank: Active/Inactive status managed from the dashboard', () 
     await userEvent.click(within(dialog).getByRole('button', { name: 'Create question' }));
     expect(await screen.findByText('A manually entered question?')).toBeInTheDocument();
     expect(within(row('A manually entered question?')).getByText('Active')).toBeInTheDocument();
-  });
+  }, 20_000); // several dialogs and refetches; allow for a loaded machine
 });

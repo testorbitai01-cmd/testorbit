@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { AdminRole } from '@test-orbit/shared';
 import { forbidden, unauthorized } from '../lib/errors.js';
+import { enterStudentCluster } from '../lib/cluster.js';
 import { resolveAdminSession, resolveStudentSession } from '../lib/sessions.js';
 
 export interface AuthenticatedAdmin {
@@ -64,5 +65,6 @@ export async function requireStudent(req: Request, _res: Response, next: NextFun
   const session = await resolveStudentSession(req);
   if (!session) throw unauthorized('Your session has ended. Please sign in again or contact the support team.', 'STUDENT_UNAUTHENTICATED');
   req.studentId = session.studentId;
-  next();
+  // A signed-in student always works in their own cluster, whatever link they opened.
+  await enterStudentCluster(session.studentId, req, next);
 }

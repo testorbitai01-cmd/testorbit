@@ -46,6 +46,7 @@ export function SettingsPage() {
 const GROUP_LABELS: Record<EventRuleGroup, string> = {
   TAB_SWITCH: 'Tab-switch rule (warn, then terminate)',
   GENERAL: 'General rule (warn, then terminate)',
+  ONE_WARNING: 'One warning, then terminate (counted per event)',
   WARN_ONLY: 'Warn only (never terminates)',
   LOG_ONLY: 'Log only (no warning)',
 };
@@ -181,6 +182,11 @@ function PolicySettings() {
             </Field>
             <Field label="Resume code validity (minutes)">
               {({ id }) => <Input id={id} type="number" min={5} max={1440} value={s.session.resumeCodeTtlMinutes} onChange={(e) => upd((d) => void (d.session.resumeCodeTtlMinutes = num(e.target.value)))} />}
+            </Field>
+            <Field label="Code runs per coding question" hint="How many times a student may press Run (0–200; 0 = no runs)">
+              {({ id, describedBy }) => (
+                <Input id={id} aria-describedby={describedBy} type="number" min={0} max={200} value={s.session.maxCodeRunsPerQuestion} onChange={(e) => upd((d) => void (d.session.maxCodeRunsPerQuestion = num(e.target.value)))} />
+              )}
             </Field>
           </div>
         </section>

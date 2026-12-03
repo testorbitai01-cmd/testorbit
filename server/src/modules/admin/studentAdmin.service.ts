@@ -12,6 +12,7 @@
  * Admin and reviewer accounts are separate tables and are never touched.
  */
 import { EDUCATION_LEVELS, type Registration } from '@test-orbit/shared';
+import { currentClusterId } from '../../lib/cluster.js';
 import { conflict, notFound, unprocessable } from '../../lib/errors.js';
 import { Prisma, num, type Tx } from '../../lib/prisma.js';
 import { findDuplicateFields, type DuplicateField } from '../students/student.service.js';
@@ -44,7 +45,8 @@ export async function updateStudentByAdmin(id: string, input: Registration, tx: 
   const student = await tx.student.findUnique({ where: { id }, include: { domain: true, education: true, _count: { select: { sessions: true } } } });
   if (!student || student.archivedAt) throw notFound('Student not found');
 
-  const domain = await tx.domain.findUnique({ where: { slug: input.domainSlug } });
+  // Domains are looked up in the student's own cluster.
+  const domain = await tx.domain.findUnique({ where: { clusterId_slug: { clusterId: student.clusterId, slug: input.domainSlug } } });
   if (!domain) throw unprocessable('The selected domain does not exist', { fieldErrors: { domainSlug: 'Select a valid domain' } });
   if (domain.id !== student.domainId && (student.domainLockedAt || student._count.sessions > 0)) {
     throw conflict(
@@ -54,7 +56,7 @@ export async function updateStudentByAdmin(id: string, input: Registration, tx: 
     );
   }
 
-  const duplicates = await findDuplicateFields(input, id, tx);
+  const duplicates = await findDuplicateFields(input, id, tx, student.clusterId);
   if (duplicates.length) throw duplicateError(duplicates);
 
   const scalar = {
@@ -106,7 +108,7 @@ export async function updateStudentByAdmin(id: string, input: Registration, tx: 
     await tx.student.update({ where: { id }, data: { ...scalar, domainId: domain.id } });
   } catch (e) {
     // A concurrent registration took one of the identifiers: the unique constraints win.
-    if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') throw duplicateError(await findDuplicateFields(input, id));
+    if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') throw duplicateError(await findDuplicateFields(input, id, undefined, student.clusterId));
     throw e;
   }
   return { changed, student: { fullName: input.fullName, registrationNumber: input.registrationNumber } };
@@ -176,26 +178,70 @@ export async function purgeStudent(id: string, tx: Tx) {
   };
 }
 
+/** What "Delete all records" (Reports) would remove, shown in the confirmation dialog. */
+export async function deleteAllRecordsPreview(tx: Tx) {
+  const clusterId = currentClusterId();
+  const [students, archivedStudents, assessments, running] = await Promise.all([
+    tx.student.count({ where: { clusterId } }),
+    tx.student.count({ where: { clusterId, archivedAt: { not: null } } }),
+    tx.assessmentSession.count({ where: { student: { clusterId } } }),
+    tx.assessmentSession.count({ where: { student: { clusterId }, status: { in: ['CREATED', 'IN_PROGRESS'] } } }),
+  ]);
+  return { students, archivedStudents, assessments, running };
+}
+
+/**
+ * Reports "Delete all records": permanently delete every student of the current cluster — including archived ones —
+ * together with all assessment records (assigned questions, answers, marks, proctoring events,
+ * re-entry requests), e.g. after the results were exported. Domains, questions, papers, admin
+ * accounts and audit logs are kept. Photo files to remove are returned for after-commit cleanup.
+ */
+export async function purgeAllRecords(tx: Tx) {
+  const clusterId = currentClusterId();
+  await tx.$queryRaw`SELECT id FROM "Student" WHERE "clusterId" = ${clusterId} FOR UPDATE`;
+  const inCluster = { student: { clusterId } };
+  const [answers, events, reentryRequests, photos] = await Promise.all([
+    tx.studentAnswer.count({ where: { session: inCluster } }),
+    tx.proctoringEvent.count({ where: inCluster }),
+    tx.reentryRequest.count({ where: inCluster }),
+    tx.identityPhoto.findMany({ where: { deletedAt: null, ...inCluster }, select: { storageKey: true } }),
+  ]);
+  // Sessions first: assigned questions, answers, events and re-entry requests cascade from them.
+  const assessments = await tx.assessmentSession.deleteMany({ where: inCluster });
+  // Then the students: education records, sign-in sessions and identity-photo metadata cascade.
+  const students = await tx.student.deleteMany({ where: { clusterId } });
+  return {
+    removed: { students: students.count, assessments: assessments.count, answers, events, reentryRequests },
+    photoKeys: photos.map((p) => p.storageKey),
+  };
+}
+
 /** What "Delete all students" would do, shown in the confirmation dialog. */
 export async function deleteAllPreview(tx: Tx) {
-  const where = { archivedAt: null } as const;
+  const where = { archivedAt: null, clusterId: currentClusterId() } as const;
   const [total, withHistory, active] = await Promise.all([
     tx.student.count({ where }),
     tx.student.count({ where: { ...where, sessions: { some: {} } } }),
     tx.student.count({ where: { ...where, sessions: { some: { status: { in: [...ACTIVE_SESSION_STATUSES] } } } } }),
   ]);
-  return { total, toDelete: total - withHistory, toArchive: withHistory - active, skipped: active };
+  return { total, toDelete: total - withHistory, toArchive: withHistory - active, toPurge: active };
 }
 
-/** Remove every (non-archived) student using the same per-student policy, in one transaction. */
+/**
+ * Remove every (non-archived) student of the current cluster in one transaction: no history → deleted; only finished
+ * assessments → archived (results kept); an unfinished assessment (in progress, paused or under
+ * review) → permanently deleted together with their assessment records, as in purgeStudent.
+ * Domains, questions, papers, admins and audit logs are never touched.
+ */
 export async function removeAllStudents(tx: Tx) {
-  await tx.$queryRaw`SELECT id FROM "Student" WHERE "archivedAt" IS NULL FOR UPDATE`;
+  const clusterId = currentClusterId();
+  await tx.$queryRaw`SELECT id FROM "Student" WHERE "archivedAt" IS NULL AND "clusterId" = ${clusterId} FOR UPDATE`;
   const students = await tx.student.findMany({
-    where: { archivedAt: null },
+    where: { archivedAt: null, clusterId },
     select: { id: true, sessions: { select: { status: true } }, identityPhotos: { where: { deletedAt: null }, select: { storageKey: true } } },
   });
-  const skipped = students.filter((s) => s.sessions.some((x) => isActiveStatus(x.status)));
-  const toArchive = students.filter((s) => s.sessions.length > 0 && !skipped.includes(s));
+  const toPurge = students.filter((s) => s.sessions.some((x) => isActiveStatus(x.status)));
+  const toArchive = students.filter((s) => s.sessions.length > 0 && !toPurge.includes(s));
   const toDelete = students.filter((s) => s.sessions.length === 0);
 
   if (toDelete.length) await tx.student.deleteMany({ where: { id: { in: toDelete.map((s) => s.id) } } });
@@ -204,10 +250,16 @@ export async function removeAllStudents(tx: Tx) {
     await tx.student.updateMany({ where: { id: { in: ids } }, data: { archivedAt: new Date() } });
     await tx.studentAuthSession.deleteMany({ where: { studentId: { in: ids } } });
   }
+  if (toPurge.length) {
+    const ids = toPurge.map((s) => s.id);
+    // Sessions first: assigned questions, answers, events and re-entry requests cascade from them.
+    await tx.assessmentSession.deleteMany({ where: { studentId: { in: ids } } });
+    await tx.student.deleteMany({ where: { id: { in: ids } } });
+  }
   return {
     deleted: toDelete.length,
     archived: toArchive.length,
-    skipped: skipped.length,
-    photoKeys: toDelete.flatMap((s) => s.identityPhotos.map((p) => p.storageKey)),
+    purged: toPurge.length,
+    photoKeys: [...toDelete, ...toPurge].flatMap((s) => s.identityPhotos.map((p) => p.storageKey)),
   };
 }

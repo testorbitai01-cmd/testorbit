@@ -34,8 +34,8 @@ function policyText(w: WarningItem): string {
   if (p?.maxWarnings == null || p.warningNumber == null) return 'This event is recorded for review by the placement team.';
   if (isFinalWarning(w)) {
     return p.ruleGroup === 'TAB_SWITCH'
-      ? 'Final warning: if you switch tabs again, your assessment will be ended and sent for review.'
-      : 'Final warning: one more event of this kind will end your assessment and send it for review.';
+      ? 'Final warning: if you switch tabs or leave this window again, your assessment will be ended and sent for review.'
+      : 'Final warning: if this happens again, your assessment will be ended and sent for review.';
   }
   return `This event is recorded. After ${p.maxWarnings} warning${p.maxWarnings === 1 ? '' : 's'} the next one ends your assessment and sends it for review.`;
 }

@@ -5,6 +5,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertOctagon, Ban, CheckCircle2, Clock, KeyRound, LifeBuoy, PauseCircle } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { resumeRedeemSchema, type ResumeRedeemInput } from '@test-orbit/shared';
+import { useStudentPath } from '@/components/ClusterScope';
 import { Button, ButtonLink } from '@/components/ui/Button';
 import { Card, CardBody, CardHeader } from '@/components/ui/Card';
 import { Field, Input, Textarea } from '@/components/ui/Form';
@@ -12,12 +13,16 @@ import { Alert, LoadingState } from '@/components/ui/States';
 import { useToast } from '@/components/ui/Toast';
 import { studentKeys, useStudentProfile } from '@/hooks/useStudent';
 import { ApiError, api, errorMessage } from '@/services/api';
+import { exitFullscreen } from '@/services/fullscreen';
 import { releaseMedia } from '@/services/media';
 import type { SessionStatusResponse } from '@/types/api';
 import { fmtDateTime, fmtMinutes } from '@/utils/format';
 
 export function SessionStatusPage() {
   const profile = useStudentProfile();
+  const to = useStudentPath();
+  // Outside the assessment the full-screen lock does not apply (it returns when the student resumes).
+  useEffect(() => void exitFullscreen(), []);
   const location = useLocation();
   const { message, status: reportedStatus } = (location.state as { message?: string; status?: string } | null) ?? {};
   const signedIn = Boolean(profile.data);
@@ -59,7 +64,7 @@ export function SessionStatusPage() {
         <Card>
           <CardBody>
             <p className="text-sm text-ink-muted">You have not started an assessment yet.</p>
-            <ButtonLink to="/instructions" className="mt-4">
+            <ButtonLink to={to('/instructions')} className="mt-4">
               Go to instructions
             </ButtonLink>
           </CardBody>
@@ -68,13 +73,13 @@ export function SessionStatusPage() {
 
       {s?.status === 'IN_PROGRESS' && (
         <StatusCard icon={<Clock className="size-6" />} tone="brand" title="Your assessment is in progress">
-          <ButtonLink to={`/assessment/${s.id}`}>Return to the assessment</ButtonLink>
+          <ButtonLink to={to(`/assessment/${s.id}`)}>Return to the assessment</ButtonLink>
         </StatusCard>
       )}
 
       {(s?.status === 'SUBMITTED' || s?.status === 'EXPIRED') && (
         <StatusCard icon={<CheckCircle2 className="size-6" />} tone="success" title="Your assessment has been submitted">
-          <ButtonLink to={`/assessment/${s.id}/submitted`} variant="secondary">
+          <ButtonLink to={to(`/assessment/${s.id}/submitted`)} variant="secondary">
             View confirmation
           </ButtonLink>
         </StatusCard>
@@ -129,7 +134,7 @@ export function SessionStatusPage() {
       {!signedIn && (
         <p className="text-center text-sm text-ink-muted">
           Haven’t started yet?{' '}
-          <Link to="/" className="font-medium text-brand-700 hover:underline">
+          <Link to={to('/')} className="font-medium text-brand-700 hover:underline">
             Go to the home page
           </Link>
         </p>
@@ -199,6 +204,7 @@ function NoteForm({ sessionId, initial }: { sessionId: string; initial: string }
 
 function ResumeForm({ defaultRegistrationNumber }: { defaultRegistrationNumber?: string }) {
   const navigate = useNavigate();
+  const to = useStudentPath();
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const {
@@ -213,7 +219,7 @@ function ResumeForm({ defaultRegistrationNumber }: { defaultRegistrationNumber?:
       const { sessionId } = await api.post<{ sessionId: string }>('/assessment/resume', values);
       await qc.invalidateQueries({ queryKey: ['student'] });
       qc.removeQueries({ queryKey: ['assessment', sessionId] });
-      navigate(`/assessment/${sessionId}`, { replace: true });
+      navigate(to(`/assessment/${sessionId}`), { replace: true });
     } catch (e) {
       setError(e instanceof ApiError ? e.message : 'Could not resume');
     }

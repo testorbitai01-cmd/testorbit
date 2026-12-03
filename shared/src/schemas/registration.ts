@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { tidyCollegeName } from '../college.js';
 import { EDUCATION_LEVEL_LABELS, GRADE_TYPES, GRADE_TYPE_MAX } from '../constants.js';
 import { domainSlugSchema } from './domain.js';
 
@@ -80,7 +81,8 @@ export const registrationSchema = z
     mobileNumber: mobileNumberSchema,
     collegeEmail: emailSchema('College email'),
     personalEmail: emailSchema('Personal email'),
-    collegeName: trimmed(2, 200, 'College name'),
+    // Extra spaces are tidied so the same college is not stored twice by accident.
+    collegeName: trimmed(2, 200, 'College name').transform(tidyCollegeName),
     location: trimmed(2, 120, 'Location'),
     department: trimmed(2, 120, 'Department'),
     yearOfPassing: yearSchema('Year of passing').refine((y) => y >= CURRENT_YEAR - 10, {

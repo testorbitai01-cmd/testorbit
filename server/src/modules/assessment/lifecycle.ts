@@ -8,6 +8,7 @@ import type { AssessmentSession, ReentryTrigger } from '@prisma/client';
 import { type SessionStatus, type Settings } from '@test-orbit/shared';
 import { conflict, notFound } from '../../lib/errors.js';
 import { Prisma, num, num0, type Tx } from '../../lib/prisma.js';
+import { AUTO_EVAL_PENDING, canAutoEvaluate } from '../coding/autoEvalPolicy.js';
 import { fromSnapshot, historicalQuestion } from './questionSnapshot.js';
 import { computeTotals, isBlankAnswer, scoreMcq } from './scoring.js';
 
@@ -61,8 +62,10 @@ export async function finalizeSession(
   const questions = await tx.sessionQuestion.findMany({
     where: { sessionId: session.id },
     include: {
-      answer: { select: { selectedOptionId: true, answerText: true } },
-      question: { select: { type: true, options: { where: { isCorrect: true }, select: { id: true } } } },
+      answer: { select: { selectedOptionId: true, answerText: true, language: true } },
+      question: {
+        select: { type: true, codeLanguages: true, _count: { select: { testCases: true } }, options: { where: { isCorrect: true }, select: { id: true } } },
+      },
     },
   });
 
@@ -76,6 +79,7 @@ export async function finalizeSession(
     let marksAwarded: number | null = null;
     let comment: string | null = null;
     let evaluatedAt: Date | null = null;
+    let queueAutoEval = false;
     if (type === 'MCQ') {
       ({ isCorrect, marksAwarded } = scoreMcq({
         marks: num0(sq.marks),
@@ -88,6 +92,9 @@ export async function finalizeSession(
       marksAwarded = 0;
       comment = 'No answer submitted';
       evaluatedAt = opts.now;
+    } else if (sq.question) {
+      // Code with test cases in a runnable language is marked automatically (coding/grading.ts).
+      queueAutoEval = canAutoEvaluate({ type, codeLanguages: sq.question.codeLanguages, testCaseCount: sq.question._count.testCases }, sq.answer?.language);
     }
     await tx.sessionQuestion.update({
       where: { id: sq.id },
@@ -96,6 +103,7 @@ export async function finalizeSession(
         marksAwarded: marksAwarded === null ? null : new Prisma.Decimal(marksAwarded),
         evaluatedAt,
         evaluatorComment: comment,
+        ...(queueAutoEval ? { autoEvalStatus: AUTO_EVAL_PENDING, autoEvalNextAt: opts.now, autoEvalAttempts: 0 } : {}),
       },
     });
     totalsInput.push({ type, marks: num0(sq.marks), marksAwarded });

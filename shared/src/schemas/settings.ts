@@ -7,15 +7,17 @@ import { PAPER_DURATION_MAX, PAPER_DURATION_MIN, SECTION_QUESTIONS_MAX } from '.
  * stored in the SystemSetting table (validated with this schema on read and write).
  */
 export const DEFAULT_EVENT_RULES: Record<ClientEventType, EventRuleGroup> = {
+  // Switching tabs and switching to another window count together: one warning, then the session ends.
   TAB_HIDDEN: 'TAB_SWITCH',
-  WINDOW_BLUR: 'GENERAL',
+  WINDOW_BLUR: 'TAB_SWITCH',
   CAMERA_DISCONNECTED: 'GENERAL',
   MICROPHONE_DISCONNECTED: 'GENERAL',
   NETWORK_OFFLINE: 'LOG_ONLY',
   NETWORK_RESTORED: 'LOG_ONLY',
   PAGE_UNLOAD: 'LOG_ONLY',
-  // Automatic detections can be wrong, so by default they warn but never terminate.
-  MULTIPLE_FACES_DETECTED: 'WARN_ONLY',
+  // More than one person in view: one warning, the second detection ends the session (sent for review).
+  MULTIPLE_FACES_DETECTED: 'ONE_WARNING',
+  // The other automatic detections can be wrong (lighting, background voices), so they only warn.
   FACE_NOT_VISIBLE: 'WARN_ONLY',
   SPEECH_DETECTED: 'WARN_ONLY',
   CAMERA_MONITORING_UNAVAILABLE: 'LOG_ONLY',
@@ -102,6 +104,8 @@ export const settingsSchema = z.object({
     answerGraceSeconds: z.coerce.number().int().min(0).max(60).default(5),
     /** How long an approved re-entry resume code stays valid. */
     resumeCodeTtlMinutes: z.coerce.number().int().min(5).max(1440).default(60),
+    /** How many times a student may press "Run" on each coding question (each run uses the code runner). */
+    maxCodeRunsPerQuestion: z.coerce.number().int().min(0).max(200).default(20),
   }),
   identityPhoto: z.object({
     required: z.boolean().default(true),

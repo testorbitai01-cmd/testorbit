@@ -1,6 +1,8 @@
 import { Suspense, lazy, type ComponentType } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { ClusterScope } from '@/components/ClusterScope';
+import { FullscreenLock } from '@/components/FullscreenLock';
 import { ButtonLink } from '@/components/ui/Button';
 import { EmptyState, LoadingState } from '@/components/ui/States';
 import { ToastProvider } from '@/components/ui/Toast';
@@ -8,6 +10,7 @@ import { PublicLayout } from '@/layouts/PublicLayout';
 const AdminLoginPage = lazyNamed(() => import('@/pages/admin/AdminLoginPage'), 'AdminLoginPage');
 const AssessmentsPage = lazyNamed(() => import('@/pages/admin/AssessmentsPage'), 'AssessmentsPage');
 const AuditLogsPage = lazyNamed(() => import('@/pages/admin/AuditLogsPage'), 'AuditLogsPage');
+const ClustersPage = lazyNamed(() => import('@/pages/admin/ClustersPage'), 'ClustersPage');
 const DashboardPage = lazyNamed(() => import('@/pages/admin/DashboardPage'), 'DashboardPage');
 const DomainsPage = lazyNamed(() => import('@/pages/admin/DomainsPage'), 'DomainsPage');
 const PaperDetailPage = lazyNamed(() => import('@/pages/admin/PaperDetailPage'), 'PaperDetailPage');
@@ -43,6 +46,27 @@ const queryClient = new QueryClient({
   },
 });
 
+const studentRoutes = (
+  <>
+    <Route index element={<LandingPage />} />
+    {/* From registration until submission the student works in full screen. */}
+    <Route element={<FullscreenLock />}>
+      <Route element={<PublicLayout />}>
+        <Route path="register" element={<RegisterPage />} />
+        <Route path="device-check" element={<DeviceCheckPage />} />
+      </Route>
+      <Route element={<PublicLayout wide />}>
+        <Route path="instructions" element={<InstructionsPage />} />
+      </Route>
+      <Route path="assessment/:sessionId" element={<AssessmentPage />} />
+    </Route>
+    <Route element={<PublicLayout />}>
+      <Route path="session-status" element={<SessionStatusPage />} />
+      <Route path="assessment/:sessionId/submitted" element={<SubmittedPage />} />
+    </Route>
+  </>
+);
+
 function NotFound() {
   return <EmptyState title="Page not found" description="The page you are looking for does not exist." action={<ButtonLink to="/">Go home</ButtonLink>} />;
 }
@@ -54,21 +78,18 @@ export function App() {
         <BrowserRouter>
           <Suspense fallback={<LoadingState />}>
           <Routes>
-            <Route path="/" element={<LandingPage />} />
-            <Route element={<PublicLayout />}>
-              <Route path="/register" element={<RegisterPage />} />
-              <Route path="/device-check" element={<DeviceCheckPage />} />
-              <Route path="/session-status" element={<SessionStatusPage />} />
-              <Route path="/assessment/:sessionId/submitted" element={<SubmittedPage />} />
+            {/* Student pages: the default cluster at the site root, each college's cluster at /c/<slug>. */}
+            <Route path="/" element={<ClusterScope />}>
+              {studentRoutes}
             </Route>
-            <Route element={<PublicLayout wide />}>
-              <Route path="/instructions" element={<InstructionsPage />} />
+            <Route path="/c/:clusterSlug" element={<ClusterScope />}>
+              {studentRoutes}
             </Route>
-            <Route path="/assessment/:sessionId" element={<AssessmentPage />} />
 
             <Route path="/admin/login" element={<AdminLoginPage />} />
             <Route path="/admin" element={<AdminLayout />}>
               <Route index element={<Navigate to="/admin/dashboard" replace />} />
+              <Route path="clusters" element={<ClustersPage />} />
               <Route path="dashboard" element={<DashboardPage />} />
               <Route path="students" element={<StudentsPage />} />
               <Route path="students/:studentId" element={<StudentDetailPage />} />

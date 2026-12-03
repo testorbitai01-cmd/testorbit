@@ -199,18 +199,18 @@ describe('StudentsPage', () => {
     const posts: unknown[] = [];
     mockFetch({
       ...base,
-      'GET /api/admin/students/delete-all/preview': () => jsonResponse({ total: 5, toDelete: 3, toArchive: 1, skipped: 1 }),
+      'GET /api/admin/students/delete-all/preview': () => jsonResponse({ total: 5, toDelete: 3, toArchive: 1, toPurge: 1 }),
       'POST /api/admin/students/delete-all': (init) => {
         posts.push(body(init));
-        return jsonResponse({ deleted: 3, archived: 1, skipped: 1 });
+        return jsonResponse({ deleted: 3, archived: 1, purged: 1 });
       },
     });
     renderAdmin('/admin/students', '/admin/students', <StudentsPage />);
     await userEvent.click(await screen.findByRole('button', { name: 'Delete all students' }));
     const dialog = await screen.findByRole('dialog', { name: 'Delete all students' });
-    expect(await within(dialog).findByText('4 of 5 students will be removed')).toBeInTheDocument();
-    expect(within(dialog).getByText(/1 with an assessment in progress or under review: skipped/)).toBeInTheDocument();
-    const go = within(dialog).getByRole('button', { name: 'Delete 4 students' });
+    expect(await within(dialog).findByText('5 of 5 students will be removed')).toBeInTheDocument();
+    expect(within(dialog).getByText(/1 with an assessment in progress or under review: permanently deleted together with that assessment/)).toBeInTheDocument();
+    const go = within(dialog).getByRole('button', { name: 'Delete 5 students' });
     expect(go).toBeDisabled();
     await userEvent.type(within(dialog).getByLabelText(/Type DELETE to confirm/), 'delete');
     expect(go).toBeDisabled(); // exact, case-sensitive word

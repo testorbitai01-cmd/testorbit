@@ -7,12 +7,15 @@ export type SaveState = 'saved' | 'pending' | 'saving' | 'error';
 export interface LocalAnswer {
   selectedOptionId: string | null;
   answerText: string | null;
+  /** Coding answers: the language of the code. */
+  language?: string | null;
 }
 
 interface Payload {
   sessionQuestionId: string;
   selectedOptionId?: string | null;
   answerText?: string | null;
+  language?: string | null;
 }
 
 interface SaveResponse {
@@ -39,7 +42,7 @@ const MAX_BACKOFF_MS = 15_000;
  */
 export function useAnswerSync(sessionId: string, initial: Record<string, SavedAnswer>, onSessionEnded: () => void) {
   const [answers, setAnswers] = useState<Record<string, LocalAnswer>>(() =>
-    Object.fromEntries(Object.entries(initial).map(([k, v]) => [k, { selectedOptionId: v.selectedOptionId, answerText: v.answerText }])),
+    Object.fromEntries(Object.entries(initial).map(([k, v]) => [k, { selectedOptionId: v.selectedOptionId, answerText: v.answerText, language: v.language ?? null }])),
   );
   const [states, setStates] = useState<Record<string, SaveState>>({});
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(() => {
@@ -153,11 +156,12 @@ export function useAnswerSync(sessionId: string, initial: Record<string, SavedAn
     [queue],
   );
 
+  /** Text / code answer; coding answers also carry their language. */
   const setTextAnswer = useCallback(
-    (qid: string, text: string) => {
+    (qid: string, text: string, language?: string | null) => {
       if (ended.current) return;
-      setAnswers((all) => ({ ...all, [qid]: { selectedOptionId: null, answerText: text } }));
-      queue({ sessionQuestionId: qid, answerText: text }, TEXT_DEBOUNCE_MS);
+      setAnswers((all) => ({ ...all, [qid]: { selectedOptionId: null, answerText: text, language: language ?? null } }));
+      queue({ sessionQuestionId: qid, answerText: text, ...(language ? { language } : {}) }, TEXT_DEBOUNCE_MS);
     },
     [queue],
   );

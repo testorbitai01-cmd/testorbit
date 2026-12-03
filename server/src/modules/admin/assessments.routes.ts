@@ -9,11 +9,14 @@ import {
 } from '@test-orbit/shared';
 import { z } from 'zod';
 import { audit } from '../../lib/audit.js';
-import { badRequest, conflict, notFound } from '../../lib/errors.js';
+import { currentClusterId } from '../../lib/cluster.js';
+import { AppError, badRequest, conflict, notFound, unprocessable } from '../../lib/errors.js';
+import { RunnerError } from '../../lib/judge0.js';
 import { Prisma, num, num0, prisma } from '../../lib/prisma.js';
 import { requireRole } from '../../middleware/auth.js';
 import { finalizeSession, lockSession, recomputeTotals } from '../assessment/lifecycle.js';
 import { historicalQuestion } from '../assessment/questionSnapshot.js';
+import { applyAutoEvaluation, evaluateCodingAnswer } from '../coding/grading.js';
 import { buildSessionDetail } from './sessionDetail.js';
 import { studentSearchWhere } from './students.routes.js';
 
@@ -27,7 +30,7 @@ adminAssessmentsRouter.get('/', async (req, res) => {
   const where: Prisma.AssessmentSessionWhereInput = {
     ...(q.status ? { status: q.status } : {}),
     ...(q.evaluationStatus ? { evaluationStatus: q.evaluationStatus } : {}),
-    student: { AND: [studentSearchWhere(q.search), q.domain ? { domain: { slug: q.domain } } : {}] },
+    student: { AND: [{ clusterId: currentClusterId() }, studentSearchWhere(q.search), q.domain ? { domain: { slug: q.domain } } : {}] },
   };
   const [total, items] = await Promise.all([
     prisma.assessmentSession.count({ where }),
@@ -102,6 +105,43 @@ adminAssessmentsRouter.put('/:sessionId/questions/:sessionQuestionId/evaluation'
     await audit(
       req,
       { action: 'CODING_EVALUATED', entityType: 'SessionQuestion', entityId: sq.id, details: { sessionId, oldValue: null, newValue: input.marksAwarded } },
+      tx,
+    );
+  });
+  res.json(await buildSessionDetail(sessionId));
+});
+
+/**
+ * Run the test cases again on a coding answer (e.g. after fixing a test case) and award the marks.
+ * Replaces any earlier marks for that answer; audited with the old and new value.
+ */
+adminAssessmentsRouter.post('/:sessionId/questions/:sessionQuestionId/auto-evaluate', requireRole('ADMIN'), async (req, res) => {
+  const { sessionId, sessionQuestionId } = sqParam.parse(req.params);
+  const session = await prisma.assessmentSession.findUnique({ where: { id: sessionId }, select: { status: true } });
+  if (!session) throw notFound('Assessment not found');
+  if (!FINAL_SESSION_STATUSES.includes(session.status)) throw conflict('Coding answers can be evaluated after the assessment has ended', undefined, 'SESSION_NOT_FINAL');
+  const sq = await prisma.sessionQuestion.findFirst({ where: { id: sessionQuestionId, sessionId }, select: { id: true } });
+  if (!sq) throw notFound('Question not found in this session');
+
+  let evaluation: Awaited<ReturnType<typeof evaluateCodingAnswer>>;
+  try {
+    evaluation = await evaluateCodingAnswer(sq.id);
+  } catch (e) {
+    if (e instanceof RunnerError) throw new AppError(503, e.kind === 'LIMIT' ? 'RUNNER_BUSY' : 'RUNNER_UNAVAILABLE', e.message);
+    throw e;
+  }
+  if (!evaluation.ok) throw unprocessable(evaluation.reason, undefined, 'NOT_AUTO_EVALUABLE');
+  const { result } = evaluation;
+  await prisma.$transaction(async (tx) => {
+    const { previous } = await applyAutoEvaluation(tx, sq.id, result, { override: true, adminId: req.admin!.id });
+    await audit(
+      req,
+      {
+        action: 'CODING_AUTO_EVALUATED',
+        entityType: 'SessionQuestion',
+        entityId: sq.id,
+        details: { sessionId, oldValue: previous, newValue: result.marksAwarded, passed: result.passed, total: result.total },
+      },
       tx,
     );
   });

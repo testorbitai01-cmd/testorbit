@@ -1,4 +1,5 @@
-import { CSRF_HEADER } from '@test-orbit/shared';
+import { CLUSTER_HEADER, CSRF_HEADER } from '@test-orbit/shared';
+import { clusterForPath } from './cluster';
 
 /** Error thrown for any non-2xx API response (or network failure). */
 export class ApiError extends Error {
@@ -33,11 +34,12 @@ export interface RequestOptions {
   keepalive?: boolean;
 }
 
+/** API URL. Admin URLs name the selected cluster, so plain links (e.g. CSV downloads) work without the header. */
 export function buildUrl(path: string, query?: Query): string {
   const url = `/api${path}`;
-  if (!query) return url;
+  const all: Query = path.startsWith('/admin') ? { ...query, cluster: clusterForPath(path) } : (query ?? {});
   const params = new URLSearchParams();
-  for (const [k, v] of Object.entries(query)) {
+  for (const [k, v] of Object.entries(all)) {
     if (v !== undefined && v !== null && v !== '') params.set(k, String(v));
   }
   const qs = params.toString();
@@ -53,7 +55,7 @@ export function onAuthError(listener: AuthListener) {
 }
 
 async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
-  const headers: Record<string, string> = { Accept: 'application/json' };
+  const headers: Record<string, string> = { Accept: 'application/json', [CLUSTER_HEADER]: clusterForPath(path) };
   if (method !== 'GET') headers[CSRF_HEADER] = '1';
   let body: BodyInit | undefined;
   if (opts.rawBody !== undefined) {

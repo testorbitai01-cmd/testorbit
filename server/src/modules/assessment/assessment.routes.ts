@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { acknowledgeEventsSchema, proctoringEventSchema, resumeRedeemSchema, saveAnswerSchema, submitSchema } from '@test-orbit/shared';
+import { acknowledgeEventsSchema, codeRunSchema, proctoringEventSchema, resumeRedeemSchema, saveAnswerSchema, submitSchema } from '@test-orbit/shared';
 import { z } from 'zod';
 import { startStudentSession } from '../../lib/sessions.js';
 import { requireStudent } from '../../middleware/auth.js';
@@ -13,6 +13,7 @@ import {
   heartbeat,
   recordEvent,
   redeemResumeCode,
+  runStudentCode,
   saveAnswer,
   startAssessment,
   submitAssessment,
@@ -49,6 +50,12 @@ assessmentRouter.get('/:sessionId', async (req, res) => {
 assessmentRouter.post('/:sessionId/answers', async (req, res) => {
   const { sessionId } = sessionIdParam.parse(req.params);
   res.json(await saveAnswer(req.studentId!, sessionId, saveAnswerSchema.parse(req.body)));
+});
+
+/** Run a coding answer against the question's sample test cases (or a custom input). */
+assessmentRouter.post('/:sessionId/questions/:sessionQuestionId/run', async (req, res) => {
+  const { sessionId, sessionQuestionId } = sessionIdParam.extend({ sessionQuestionId: z.string().min(1).max(64) }).parse(req.params);
+  res.json(await runStudentCode(req.studentId!, sessionId, sessionQuestionId, codeRunSchema.parse(req.body)));
 });
 
 assessmentRouter.post('/:sessionId/heartbeat', async (req, res) => {

@@ -1,4 +1,5 @@
 import type { PaperData } from '@test-orbit/shared';
+import { currentClusterId, findClusterDomain } from '../../lib/cluster.js';
 import { conflict, notFound, unprocessable } from '../../lib/errors.js';
 import { Prisma, num, prisma, type Tx } from '../../lib/prisma.js';
 import { buildAssignments } from '../assessment/assignment.js';
@@ -81,7 +82,11 @@ export async function getPaper(id: string, tx: Tx = prisma) {
 }
 
 export async function listPapers() {
-  const papers = await prisma.questionPaper.findMany({ include: paperInclude, orderBy: [{ isActive: 'desc' }, { updatedAt: 'desc' }] });
+  const papers = await prisma.questionPaper.findMany({
+    where: { domain: { clusterId: currentClusterId() } },
+    include: paperInclude,
+    orderBy: [{ isActive: 'desc' }, { updatedAt: 'desc' }],
+  });
   return Promise.all(papers.map((p) => serializePaper(p)));
 }
 
@@ -100,7 +105,7 @@ function sectionRows(data: PaperData) {
 }
 
 export async function createPaper(data: PaperData, adminId: string, tx: Tx) {
-  const domain = await tx.domain.findUnique({ where: { slug: data.domainSlug } });
+  const domain = await findClusterDomain(data.domainSlug, tx);
   if (!domain) throw unprocessable('Unknown domain', { fieldErrors: { domainSlug: 'Select a valid domain' } });
   assertPoolSufficient(data.sections, await poolAvailability(domain.id, tx));
   return tx.questionPaper.create({
@@ -127,7 +132,7 @@ export async function updatePaper(id: string, data: PaperData, tx: Tx) {
   if (active > 0) {
     throw conflict(`This paper is being used by ${active} active assessment(s) and cannot be edited right now.`, undefined, 'PAPER_IN_USE');
   }
-  const domain = await tx.domain.findUnique({ where: { slug: data.domainSlug } });
+  const domain = await findClusterDomain(data.domainSlug, tx);
   if (!domain) throw unprocessable('Unknown domain', { fieldErrors: { domainSlug: 'Select a valid domain' } });
   if (domain.id !== current.domainId && current._count.sessions > 0) {
     throw conflict('The domain of a paper that has assessment history cannot be changed. Create a new paper instead.', undefined, 'PAPER_IN_USE');

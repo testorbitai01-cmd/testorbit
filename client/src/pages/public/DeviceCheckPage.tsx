@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Camera, CheckCircle2, Mic, RefreshCcw, ShieldCheck, VideoOff, XCircle } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import { useStudentPath } from '@/components/ClusterScope';
 import { Button } from '@/components/ui/Button';
 import { Card, CardBody, CardHeader } from '@/components/ui/Card';
 import { Checkbox } from '@/components/ui/Form';
@@ -24,6 +25,7 @@ export function DeviceCheckPage() {
 
 function DeviceCheck({ profile }: { profile: StudentProfile }) {
   const navigate = useNavigate();
+  const to = useStudentPath();
   const qc = useQueryClient();
   const toast = useToast();
   const support = mediaSupport();
@@ -132,7 +134,7 @@ function DeviceCheck({ profile }: { profile: StudentProfile }) {
     try {
       const updated = await api.post<StudentProfile>('/device-check/complete', { cameraOk: true, microphoneOk: true, userAgent: navigator.userAgent.slice(0, 500) });
       qc.setQueryData(studentKeys.me, updated);
-      navigate('/instructions');
+      navigate(to('/instructions'));
     } catch (e) {
       toast.error('Could not complete the device check', errorMessage(e));
     } finally {

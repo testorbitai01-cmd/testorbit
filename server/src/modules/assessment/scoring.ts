@@ -6,7 +6,8 @@
  *   • wrong      → −negativeMarks (0 unless the paper enables negative marking)
  *   • unanswered → 0 (isCorrect = null)
  * Coding:
- *   • answered   → pending manual review (marksAwarded = null) — never auto-scored
+ *   • answered   → marksAwarded = null until marked: automatically against the test cases when the
+ *                  question has them (coding/grading.ts), otherwise by a reviewer
  *   • unanswered → 0, recorded as "No answer submitted"
  */
 import { roundMarks, type EvaluationStatus } from '@test-orbit/shared';

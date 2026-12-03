@@ -1,9 +1,12 @@
 import { Router, type Request } from 'express';
-import { DEFAULT_SECTION_KEYS, bulkQuestionActionSchema, domainSlugSchema, questionInputSchema, questionListQuerySchema } from '@test-orbit/shared';
+import { DEFAULT_SECTION_KEYS, bulkQuestionActionSchema, codeTrySchema, domainSlugSchema, isRunnableLanguage, questionInputSchema, questionListQuerySchema } from '@test-orbit/shared';
 import { z } from 'zod';
 import { audit } from '../../lib/audit.js';
-import { unprocessable } from '../../lib/errors.js';
+import { currentClusterId } from '../../lib/cluster.js';
+import { AppError, badRequest, unprocessable } from '../../lib/errors.js';
+import { RunnerError, judge0Config } from '../../lib/judge0.js';
 import { Prisma, prisma } from '../../lib/prisma.js';
+import { runCustom, runTests } from '../coding/codeRunner.js';
 import {
   analyseImport,
   bulkRemovalPreview,
@@ -17,6 +20,7 @@ import {
   setQuestionsActive,
   type RemovalMode,
   importRequestSchema,
+  questionInclude,
   serializeQuestion,
   summariseImport,
   updateQuestion,
@@ -30,7 +34,7 @@ questionsRouter.get('/', async (req, res) => {
   const q = questionListQuerySchema.parse(req.query);
   const where: Prisma.QuestionWhereInput = {
     archivedAt: null,
-    ...(q.domain ? { domain: { slug: q.domain } } : {}),
+    domain: { clusterId: currentClusterId(), ...(q.domain ? { slug: q.domain } : {}) },
     ...(q.section ? { section: q.section } : {}),
     ...(q.type ? { type: q.type } : {}),
     ...(q.difficulty ? { difficulty: q.difficulty } : {}),
@@ -43,7 +47,7 @@ questionsRouter.get('/', async (req, res) => {
     prisma.question.count({ where }),
     prisma.question.findMany({
       where,
-      include: { domain: true, options: true, _count: { select: { sessionQuestions: true } } },
+      include: questionInclude,
       orderBy: [{ domain: { name: 'asc' } }, { section: 'asc' }, { createdAt: 'desc' }],
       skip: (q.page - 1) * q.pageSize,
       take: q.pageSize,
@@ -57,11 +61,12 @@ questionsRouter.get('/', async (req, res) => {
  * paper editor — plus every section key in use, for the section pickers. Grouped queries only.
  */
 questionsRouter.get('/pool-summary', async (_req, res) => {
+  const inCluster = { clusterId: currentClusterId() };
   const [rows, bankSections, paperSections, domains] = await Promise.all([
-    prisma.question.groupBy({ by: ['domainId', 'section', 'type'], where: { isActive: true, archivedAt: null }, _count: { _all: true } }),
-    prisma.question.groupBy({ by: ['section'], where: { archivedAt: null } }),
-    prisma.paperSection.groupBy({ by: ['key'] }),
-    prisma.domain.findMany({ select: { id: true, slug: true } }),
+    prisma.question.groupBy({ by: ['domainId', 'section', 'type'], where: { isActive: true, archivedAt: null, domain: inCluster }, _count: { _all: true } }),
+    prisma.question.groupBy({ by: ['section'], where: { archivedAt: null, domain: inCluster } }),
+    prisma.paperSection.groupBy({ by: ['key'], where: { paper: { domain: inCluster } } }),
+    prisma.domain.findMany({ where: inCluster, select: { id: true, slug: true } }),
   ]);
   const slugById = new Map(domains.map((d) => [d.id, d.slug]));
   const sections = [...new Set<string>([...DEFAULT_SECTION_KEYS, ...bankSections.map((s) => s.section), ...paperSections.map((s) => s.key)])].sort(
@@ -71,6 +76,40 @@ questionsRouter.get('/pool-summary', async (_req, res) => {
     pools: rows.map((r) => ({ domain: slugById.get(r.domainId), section: r.section, type: r.type, count: r._count._all })),
     sections,
   });
+});
+
+/** Is the code runner (Judge0) set up? The question editor offers "Try a solution" only when it is. */
+questionsRouter.get('/code-runner', (_req, res) => {
+  const config = judge0Config();
+  res.json({ enabled: config !== null, provider: config?.provider ?? null });
+});
+
+/**
+ * "Try a solution" in the question editor: run code against the (possibly unsaved) test cases —
+ * hidden ones included — or a custom input, to check the test cases or fill in expected outputs.
+ */
+questionsRouter.post('/code-run', async (req, res) => {
+  const input = codeTrySchema.parse(req.body);
+  if (!isRunnableLanguage(input.language)) throw badRequest('HTML and XML are previewed, not run', undefined, 'NOT_RUNNABLE');
+  const cfg = {
+    language: input.language,
+    sourceCode: input.sourceCode,
+    sqlSetup: input.sqlSetup,
+    timeLimitSeconds: input.timeLimitSeconds,
+    memoryLimitMb: input.memoryLimitMb,
+    outputMatch: input.outputMatch,
+  };
+  try {
+    if (input.customInput != null || input.testCases.length === 0) {
+      res.json({ mode: 'custom', results: [await runCustom(cfg, input.customInput ?? '')] });
+      return;
+    }
+    const results = await runTests(cfg, input.testCases);
+    res.json({ mode: 'tests', results, passed: results.filter((r) => r.verdict === 'PASSED').length, total: results.length });
+  } catch (e) {
+    if (e instanceof RunnerError) throw new AppError(503, e.kind === 'NOT_CONFIGURED' ? 'RUNNER_NOT_CONFIGURED' : e.kind === 'LIMIT' ? 'RUNNER_BUSY' : 'RUNNER_UNAVAILABLE', e.message);
+    throw e;
+  }
 });
 
 /** Counts and active-paper impact for the bulk archive / delete dialog (domain scope unless ?scope=all). */

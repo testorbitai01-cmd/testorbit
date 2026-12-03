@@ -4,7 +4,8 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, Camera, Clock, KeyRound, LogIn, ShieldCheck, Sparkles } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { studentSignInSchema, type StudentSignInInput } from '@test-orbit/shared';
+import { DEFAULT_CLUSTER_SLUG, studentSignInSchema, type StudentSignInInput } from '@test-orbit/shared';
+import { useStudentPath } from '@/components/ClusterScope';
 import { Button, ButtonLink } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Dialog } from '@/components/ui/Dialog';
@@ -12,12 +13,16 @@ import { Field, Input } from '@/components/ui/Form';
 import { Alert } from '@/components/ui/States';
 import { PublicFooter, PublicHeader } from '@/layouts/PublicLayout';
 import { ApiError, api } from '@/services/api';
+import { enterFullscreen } from '@/services/fullscreen';
 import { usePublicDomains } from '@/hooks/useDomains';
 import { pathForStep, studentKeys, useStudentProfile } from '@/hooks/useStudent';
 import type { StudentProfile } from '@/types/api';
 
 export function LandingPage() {
-  const domains = usePublicDomains().data?.domains ?? [];
+  const publicDomains = usePublicDomains();
+  const domains = publicDomains.data?.domains ?? [];
+  const college = publicDomains.data?.cluster;
+  const to = useStudentPath();
   const { data: profile } = useStudentProfile();
   const location = useLocation();
   const signedOut = (location.state as { signedOut?: boolean } | null)?.signedOut;
@@ -40,12 +45,21 @@ export function LandingPage() {
               <p className="inline-flex items-center gap-1.5 rounded-full border border-brand-200 bg-brand-50 px-3 py-1 text-xs font-medium text-brand-700">
                 <Sparkles className="size-3.5" /> Campus recruitment assessment portal
               </p>
+              {/* A college's own link shows whose assessment this is. */}
+              {college && college.slug !== DEFAULT_CLUSTER_SLUG && <p className="mt-4 text-sm font-semibold uppercase tracking-wide text-navy-950">{college.name}</p>}
               <h1 className="mt-5 text-4xl font-semibold tracking-tight text-navy-950 sm:text-5xl">
                 Your placement assessment, <span className="text-brand-600">in one focused place.</span>
               </h1>
               <p className="mt-4 max-w-xl text-lg leading-relaxed text-ink-muted">
                 Register, choose your domain, complete a quick device check and take a timed assessment with MCQ and coding questions.
               </p>
+              {publicDomains.error instanceof ApiError && publicDomains.error.code === 'CLUSTER_NOT_FOUND' && (
+                <div className="mt-6 max-w-xl">
+                  <Alert tone="danger" title="Link not found">
+                    {publicDomains.error.message}
+                  </Alert>
+                </div>
+              )}
               {signedOut && (
                 <div className="mt-6 max-w-xl">
                   <Alert tone="warn" title="Please sign in again">
@@ -55,11 +69,11 @@ export function LandingPage() {
               )}
               <div className="mt-8 flex flex-wrap gap-3">
                 {profile ? (
-                  <ButtonLink to={pathForStep(profile.nextStep, profile.session?.id)} size="lg">
+                  <ButtonLink to={to(pathForStep(profile.nextStep, profile.session?.id))} size="lg" onClick={() => void enterFullscreen()}>
                     Continue as {profile.student.fullName.split(' ')[0]} <ArrowRight className="size-4" />
                   </ButtonLink>
                 ) : (
-                  <ButtonLink to="/register" size="lg">
+                  <ButtonLink to={to('/register')} size="lg" onClick={() => void enterFullscreen()}>
                     Register for assessment <ArrowRight className="size-4" />
                   </ButtonLink>
                 )}
@@ -71,7 +85,7 @@ export function LandingPage() {
               </div>
               <p className="mt-4 text-sm text-ink-muted">
                 Assessment interrupted?{' '}
-                <Link to="/session-status" className="font-medium text-brand-700 underline-offset-2 hover:underline">
+                <Link to={to('/session-status')} className="font-medium text-brand-700 underline-offset-2 hover:underline">
                   Check your session status or enter a resume code
                 </Link>
               </p>
@@ -121,6 +135,7 @@ export function LandingPage() {
 
 function SignInDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const navigate = useNavigate();
+  const to = useStudentPath();
   const qc = useQueryClient();
   const [formError, setFormError] = useState<string | null>(null);
   const {
@@ -134,10 +149,10 @@ function SignInDialog({ open, onClose }: { open: boolean; onClose: () => void })
     try {
       const profile = await api.post<StudentProfile>('/students/sign-in', values);
       qc.setQueryData(studentKeys.me, profile);
-      navigate(pathForStep(profile.nextStep, profile.session?.id));
+      navigate(to(pathForStep(profile.nextStep, profile.session?.id)));
     } catch (e) {
       if (e instanceof ApiError && e.code === 'ASSESSMENT_ALREADY_STARTED') {
-        navigate('/session-status', { state: { message: e.message, status: e.details?.status } });
+        navigate(to('/session-status'), { state: { message: e.message, status: e.details?.status } });
         return;
       }
       setFormError(e instanceof Error ? e.message : 'Sign-in failed');

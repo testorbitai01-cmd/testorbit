@@ -1,5 +1,7 @@
 import { z } from 'zod';
+import { CODE_LANGUAGES, CODE_LIMITS } from '../coding.js';
 import { CLIENT_EVENT_TYPES } from '../constants.js';
+import { codeLimitsSchema, testCaseInputSchema } from './question.js';
 
 export const MAX_ANSWER_TEXT = 20000;
 
@@ -8,6 +10,8 @@ export const saveAnswerSchema = z
     sessionQuestionId: z.string().min(1).max(64),
     selectedOptionId: z.string().min(1).max(64).nullable().optional(),
     answerText: z.string().max(MAX_ANSWER_TEXT, { error: `Answers are limited to ${MAX_ANSWER_TEXT} characters` }).nullable().optional(),
+    /** Coding answers: the language the code is written in. */
+    language: z.enum(CODE_LANGUAGES).nullable().optional(),
     /**
      * Client-side monotonic sequence number. The server only applies a save
      * whose sequence is greater than the stored one, so a delayed older request
@@ -19,6 +23,27 @@ export const saveAnswerSchema = z
     error: 'Provide either selectedOptionId or answerText, not both',
   });
 export type SaveAnswerInput = z.input<typeof saveAnswerSchema>;
+
+/**
+ * A student's "Run": the sample test cases (default) or one custom input. Hidden test cases are
+ * only run when the assessment is marked.
+ */
+export const codeRunSchema = z.object({
+  language: z.enum(CODE_LANGUAGES, { error: 'Choose a language' }),
+  sourceCode: z.string().max(MAX_ANSWER_TEXT, { error: `Code is limited to ${MAX_ANSWER_TEXT} characters` }),
+  /** Run once with this input instead of the sample tests. */
+  customInput: z.string().max(CODE_LIMITS.maxTestText, { error: `Custom input is limited to ${CODE_LIMITS.maxTestText} characters` }).nullable().optional(),
+});
+export type CodeRunInput = z.input<typeof codeRunSchema>;
+
+/** Admin: run a solution against a question's (possibly unsaved) test cases from the question editor. */
+export const codeTrySchema = codeLimitsSchema.extend({
+  language: z.enum(CODE_LANGUAGES, { error: 'Choose a language' }),
+  sourceCode: z.string().max(MAX_ANSWER_TEXT, { error: `Code is limited to ${MAX_ANSWER_TEXT} characters` }),
+  testCases: z.array(testCaseInputSchema).max(CODE_LIMITS.maxTestCases).default([]),
+  customInput: z.string().max(CODE_LIMITS.maxTestText).nullable().optional(),
+});
+export type CodeTryInput = z.input<typeof codeTrySchema>;
 
 /**
  * Event details are small, non-sensitive METADATA only (e.g. durationMs,

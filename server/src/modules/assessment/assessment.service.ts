@@ -1,19 +1,30 @@
 import crypto from 'node:crypto';
 import type { AssessmentSession } from '@prisma/client';
 import {
+  DEFAULT_STARTER_CODE,
   DETECTION_EVENT_TYPES,
   EVENT_LABELS,
+  allowedLanguages,
+  isRunnableLanguage,
+  type CodeLanguage,
+  type CodeRunInput,
+  type OutputMatchMode,
+  type RunnableLanguage,
   SESSION_STATUS_LABELS,
   type ProctoringEventInput,
   type SaveAnswerInput,
   type SectionKey,
   type SessionStatus,
+  type Settings,
 } from '@test-orbit/shared';
 import { hashToken, timingSafeEqualHex } from '../../lib/crypto.js';
 import { AppError, badRequest, conflict, gone, notFound, unauthorized } from '../../lib/errors.js';
 import { Prisma, num, num0, prisma } from '../../lib/prisma.js';
+import { currentClusterId } from '../../lib/cluster.js';
+import { RunnerError, judge0Config } from '../../lib/judge0.js';
 import { getSettings } from '../../lib/settings.js';
 import { photoStorage } from '../../lib/storage.js';
+import { runCustom, runTests } from '../coding/codeRunner.js';
 import { InsufficientPoolError, buildAssignments } from './assignment.js';
 import { describeShortfalls, eligiblePool } from './eligibility.js';
 import { applyTimeRules, finalizeSession, lockSession, pauseSession, remainingMs } from './lifecycle.js';
@@ -260,9 +271,22 @@ export async function getSessionView(studentId: string, sessionId: string) {
       optionOrder: true,
       marks: true,
       negativeMarks: true,
-      question: { select: { type: true, text: true, options: { select: { id: true, text: true } } } },
+      runCount: true,
+      question: {
+        select: {
+          type: true,
+          text: true,
+          options: { select: { id: true, text: true } },
+          codeLanguages: true,
+          starterCode: true,
+          sqlSetup: true,
+          timeLimitSeconds: true,
+          memoryLimitMb: true,
+          testCases: { orderBy: { position: 'asc' }, select: { input: true, expectedOutput: true, isSample: true } },
+        },
+      },
       questionSnapshot: true,
-      answer: { select: { selectedOptionId: true, answerText: true, clientSeq: true, savedAt: true } },
+      answer: { select: { selectedOptionId: true, answerText: true, language: true, clientSeq: true, savedAt: true } },
     },
   });
 
@@ -291,6 +315,7 @@ export async function getSessionView(studentId: string, sessionId: string) {
         marks: num0(sq.marks),
         negativeMarks: num0(sq.negativeMarks),
         options: sq.optionOrder.filter((id) => byId.has(id)).map((id) => ({ id, text: byId.get(id)! })),
+        ...(q.type === 'CODING' ? { coding: codingView(sq.question, sq.runCount) } : {}),
       };
     }),
     answers: Object.fromEntries(
@@ -301,6 +326,7 @@ export async function getSessionView(studentId: string, sessionId: string) {
           {
             selectedOptionId: sq.answer!.selectedOptionId,
             answerText: sq.answer!.answerText,
+            language: sq.answer!.language,
             clientSeq: Number(sq.answer!.clientSeq),
             savedAt: sq.answer!.savedAt,
           },
@@ -314,6 +340,36 @@ export async function getSessionView(studentId: string, sessionId: string) {
       warnings: await warningCounts(sessionId),
     },
     heartbeatIntervalSeconds: HEARTBEAT_INTERVAL_SECONDS,
+    codeRunner: { enabled: judge0Config() !== null, maxRunsPerQuestion: settings.session.maxCodeRunsPerQuestion },
+  };
+}
+
+/**
+ * What the student sees of a coding question: allowed languages with starter code, the sample test
+ * cases and limits. Hidden test cases are never sent — only how many there are.
+ */
+function codingView(
+  q: {
+    codeLanguages: string[];
+    starterCode: Prisma.JsonValue;
+    sqlSetup: string | null;
+    timeLimitSeconds: number;
+    memoryLimitMb: number;
+    testCases: { input: string; expectedOutput: string; isSample: boolean }[];
+  } | null,
+  runCount: number,
+) {
+  const languages = allowedLanguages(q?.codeLanguages);
+  const stored = (q?.starterCode ?? {}) as Partial<Record<CodeLanguage, string>>;
+  return {
+    languages,
+    starterCode: Object.fromEntries(languages.map((l) => [l, stored[l] ?? DEFAULT_STARTER_CODE[l]])),
+    sqlSetup: languages.includes('sql') ? (q?.sqlSetup ?? null) : null,
+    samples: (q?.testCases ?? []).filter((t) => t.isSample).map((t) => ({ input: t.input, expectedOutput: t.expectedOutput })),
+    hiddenTestCount: (q?.testCases ?? []).filter((t) => !t.isSample).length,
+    timeLimitSeconds: q?.timeLimitSeconds ?? null,
+    memoryLimitMb: q?.memoryLimitMb ?? null,
+    runsUsed: runCount,
   };
 }
 
@@ -325,13 +381,14 @@ export async function saveAnswer(studentId: string, sessionId: string, input: Sa
 
     const sq = await tx.sessionQuestion.findFirst({
       where: { id: input.sessionQuestionId, sessionId },
-      select: { id: true, position: true, optionOrder: true, question: { select: { type: true } }, questionSnapshot: true },
+      select: { id: true, position: true, optionOrder: true, question: { select: { type: true, codeLanguages: true } }, questionSnapshot: true },
     });
     if (!sq) throw badRequest('This question is not part of your assessment', undefined, 'INVALID_QUESTION');
     const questionType = historicalQuestion(sq.question, sq.questionSnapshot).type;
 
     let selectedOptionId: string | null = null;
     let answerText: string | null = null;
+    let language: string | null = null;
     if (questionType === 'MCQ') {
       if (input.answerText != null) throw badRequest('MCQ answers must select an option', undefined, 'INVALID_ANSWER');
       selectedOptionId = input.selectedOptionId ?? null;
@@ -341,15 +398,20 @@ export async function saveAnswer(studentId: string, sessionId: string, input: Sa
     } else {
       if (input.selectedOptionId != null) throw badRequest('Coding answers must be text', undefined, 'INVALID_ANSWER');
       answerText = input.answerText ?? null;
+      language = input.language ?? null;
+      if (language && !allowedLanguages(sq.question?.codeLanguages).includes(language as CodeLanguage)) {
+        throw badRequest('This language is not allowed for this question', undefined, 'LANGUAGE_NOT_ALLOWED');
+      }
     }
 
     // Only apply if this save is newer than the stored one (guards against out-of-order requests).
     const rows = await tx.$queryRaw<{ clientSeq: bigint; savedAt: Date }[]>`
-      INSERT INTO "StudentAnswer" ("id", "sessionQuestionId", "sessionId", "selectedOptionId", "answerText", "clientSeq", "firstSavedAt", "savedAt")
-      VALUES (${crypto.randomUUID()}, ${sq.id}, ${sessionId}, ${selectedOptionId}, ${answerText}, ${BigInt(input.clientSeq)}, ${now}, ${now})
+      INSERT INTO "StudentAnswer" ("id", "sessionQuestionId", "sessionId", "selectedOptionId", "answerText", "language", "clientSeq", "firstSavedAt", "savedAt")
+      VALUES (${crypto.randomUUID()}, ${sq.id}, ${sessionId}, ${selectedOptionId}, ${answerText}, ${language}, ${BigInt(input.clientSeq)}, ${now}, ${now})
       ON CONFLICT ("sessionQuestionId") DO UPDATE
         SET "selectedOptionId" = EXCLUDED."selectedOptionId",
             "answerText" = EXCLUDED."answerText",
+            "language" = EXCLUDED."language",
             "clientSeq" = EXCLUDED."clientSeq",
             "savedAt" = EXCLUDED."savedAt"
         WHERE "StudentAnswer"."clientSeq" < EXCLUDED."clientSeq"
@@ -412,8 +474,7 @@ export async function recordEvent(studentId: string, sessionId: string, input: P
       return {
         action: existing.action,
         warningNumber: existing.warningNumber,
-        maxWarnings:
-          existing.ruleGroup === 'TAB_SWITCH' ? settings.proctoring.tabSwitchMaxWarnings : existing.ruleGroup === 'GENERAL' ? settings.proctoring.generalMaxWarnings : null,
+        maxWarnings: maxWarningsFor(existing.ruleGroup, settings),
         eventCount: existing.eventCount,
         ruleGroup: existing.ruleGroup,
         recordedAt: existing.createdAt,
@@ -459,8 +520,10 @@ export async function recordEvent(studentId: string, sessionId: string, input: P
 
     // Counted policy groups: warnings up to the configured maximum, then termination.
     // The authoritative count lives in the database, so refreshing or a new tab cannot reset it.
-    const maxWarnings = group === 'TAB_SWITCH' ? settings.proctoring.tabSwitchMaxWarnings : settings.proctoring.generalMaxWarnings;
-    const count = (await tx.proctoringEvent.count({ where: { sessionId, ruleGroup: group, action: { in: ['WARNING', 'TERMINATED'] } } })) + 1;
+    // ONE_WARNING counts each event type on its own; TAB_SWITCH and GENERAL share a counter per group.
+    const maxWarnings = maxWarningsFor(group, settings)!;
+    const counted = group === 'ONE_WARNING' ? { ruleGroup: group, type: input.type } : { ruleGroup: group };
+    const count = (await tx.proctoringEvent.count({ where: { sessionId, ...counted, action: { in: ['WARNING', 'TERMINATED'] } } })) + 1;
 
     if (count <= maxWarnings) {
       const created = await tx.proctoringEvent.create({ data: { ...base, action: 'WARNING', warningNumber: count } });
@@ -468,7 +531,7 @@ export async function recordEvent(studentId: string, sessionId: string, input: P
     }
 
     const created = await tx.proctoringEvent.create({ data: { ...base, action: 'TERMINATED', warningNumber: null } });
-    const limitLabel = group === 'TAB_SWITCH' ? 'Tab-switch limit exceeded' : 'Proctoring warning limit exceeded';
+    const limitLabel = group === 'TAB_SWITCH' ? 'Tab-switch limit exceeded' : group === 'ONE_WARNING' ? 'Repeated after a warning' : 'Proctoring warning limit exceeded';
     // Pause (not finalise): saved answers and questions are preserved, the remaining time is frozen,
     // and a POLICY_TERMINATION re-entry request is opened for admin review.
     const paused = await pauseSession(tx, session, 'FLAGGED_FOR_REVIEW', {
@@ -479,6 +542,14 @@ export async function recordEvent(studentId: string, sessionId: string, input: P
     });
     return { action: 'TERMINATED' as const, warningNumber: null, maxWarnings, eventCount: occurrence, ruleGroup: group, recordedAt: created.createdAt, status: paused.status };
   });
+}
+
+/** Warnings allowed before the next counted event terminates; null for groups that never terminate. */
+function maxWarningsFor(group: string, settings: Settings): number | null {
+  if (group === 'TAB_SWITCH') return settings.proctoring.tabSwitchMaxWarnings;
+  if (group === 'GENERAL') return settings.proctoring.generalMaxWarnings;
+  if (group === 'ONE_WARNING') return 1;
+  return null;
 }
 
 /** The student dismissed on-screen warnings. Only their own session's events can be acknowledged. */
@@ -543,7 +614,8 @@ export async function addReentryNote(studentId: string, sessionId: string, note:
  */
 export async function redeemResumeCode(input: { registrationNumber: string; resumeCode: string }) {
   const INVALID = 'Invalid registration number or resume code';
-  const student = await prisma.student.findUnique({ where: { registrationNumber: input.registrationNumber } });
+  // Registration numbers are unique per cluster: the student must use their own college's link.
+  const student = await prisma.student.findUnique({ where: { clusterId_registrationNumber: { clusterId: currentClusterId(), registrationNumber: input.registrationNumber } } });
   if (!student || student.archivedAt) throw unauthorized(INVALID, 'INVALID_RESUME_CODE');
 
   const candidates = await prisma.reentryRequest.findMany({
@@ -604,4 +676,56 @@ export async function redeemResumeCode(input: { registrationNumber: string; resu
     });
     return { sessionId: session.id, studentId: session.studentId };
   });
+}
+
+// ───────────────────────── Code runs ─────────────────────────
+
+/**
+ * "Run" on a coding question: the sample test cases (or one custom input) on the code runner.
+ * Hidden test cases never run here. Each run counts against `maxCodeRunsPerQuestion`; a run the
+ * runner could not perform (busy, unreachable) is given back.
+ */
+export async function runStudentCode(studentId: string, sessionId: string, sessionQuestionId: string, input: CodeRunInput) {
+  if (!judge0Config()) throw new AppError(503, 'RUNNER_NOT_CONFIGURED', 'Running code is not available in this assessment. Your code is still saved and will be reviewed.');
+  if (!isRunnableLanguage(input.language)) throw badRequest('HTML and XML are previewed in the browser, not run', undefined, 'NOT_RUNNABLE');
+  const now = new Date();
+  const prepared = await prisma.$transaction(async (tx) => {
+    const session = await lockOwnSession(tx, studentId, sessionId, now);
+    if (session.status !== 'IN_PROGRESS') return { notActive: session.status };
+    const sq = await tx.sessionQuestion.findFirst({
+      where: { id: sessionQuestionId, sessionId },
+      include: { question: { include: { testCases: { where: { isSample: true }, orderBy: { position: 'asc' } } } } },
+    });
+    if (!sq) throw badRequest('This question is not part of your assessment', undefined, 'INVALID_QUESTION');
+    const q = sq.question;
+    if (!q || q.type !== 'CODING') throw badRequest('Only coding questions can be run', undefined, 'NOT_RUNNABLE');
+    if (!allowedLanguages(q.codeLanguages).includes(input.language)) throw badRequest('This language is not allowed for this question', undefined, 'LANGUAGE_NOT_ALLOWED');
+    const maxRuns = (await getSettings(tx)).session.maxCodeRunsPerQuestion;
+    const counted = await tx.sessionQuestion.updateMany({ where: { id: sq.id, runCount: { lt: maxRuns } }, data: { runCount: { increment: 1 } } });
+    if (counted.count === 0) throw conflict(`You have used all ${maxRuns} runs for this question. Your code is still saved.`, { maxRuns }, 'RUN_LIMIT_REACHED');
+    await tx.assessmentSession.update({ where: { id: sessionId }, data: { lastHeartbeatAt: now } });
+    return { question: q, maxRuns, runsUsed: sq.runCount + 1 };
+  });
+  if ('notActive' in prepared) throw sessionNotActive(prepared.notActive!);
+
+  const { question: q } = prepared;
+  const cfg = {
+    language: input.language as RunnableLanguage,
+    sourceCode: input.sourceCode,
+    sqlSetup: q.sqlSetup,
+    timeLimitSeconds: q.timeLimitSeconds,
+    memoryLimitMb: q.memoryLimitMb,
+    outputMatch: q.outputMatch as OutputMatchMode,
+  };
+  try {
+    const custom = input.customInput != null || q.testCases.length === 0;
+    const results = custom
+      ? [await runCustom(cfg, input.customInput ?? '')]
+      : await runTests(cfg, q.testCases.map((t) => ({ input: t.input, expectedOutput: t.expectedOutput, isSample: true, weight: t.weight })));
+    return { mode: custom ? ('custom' as const) : ('samples' as const), results, runsUsed: prepared.runsUsed, maxRuns: prepared.maxRuns };
+  } catch (e) {
+    if (!(e instanceof RunnerError)) throw e;
+    await prisma.sessionQuestion.updateMany({ where: { id: sessionQuestionId, runCount: { gt: 0 } }, data: { runCount: { decrement: 1 } } });
+    throw new AppError(503, e.kind === 'LIMIT' ? 'RUNNER_BUSY' : 'RUNNER_UNAVAILABLE', `${e.message} This run was not counted.`);
+  }
 }

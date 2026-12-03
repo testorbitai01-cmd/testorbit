@@ -1,5 +1,6 @@
 import { type ImportFormat, type QuestionData, parseQuestionImport } from '@test-orbit/shared';
 import { z } from 'zod';
+import { currentClusterId, findClusterDomain } from '../../lib/cluster.js';
 import { sha256 } from '../../lib/crypto.js';
 import { conflict, notFound, unprocessable } from '../../lib/errors.js';
 import { Prisma, num, num0, prisma, type Tx } from '../../lib/prisma.js';
@@ -23,14 +24,12 @@ export function questionContentHash(q: Pick<QuestionData, 'domainSlug' | 'sectio
 }
 
 async function domainIdFor(slug: string, tx: Tx = prisma): Promise<string> {
-  const d = await tx.domain.findUnique({ where: { slug } });
+  const d = await findClusterDomain(slug, tx);
   if (!d) throw unprocessable(`Unknown domain ${slug}`);
   return d.id;
 }
 
-export function serializeQuestion(
-  q: Prisma.QuestionGetPayload<{ include: { domain: true; options: true; _count: { select: { sessionQuestions: true } } } }>,
-) {
+export function serializeQuestion(q: Prisma.QuestionGetPayload<{ include: typeof questionInclude }>) {
   return {
     id: q.id,
     domain: { slug: q.domain.slug, name: q.domain.name },
@@ -47,10 +46,41 @@ export function serializeQuestion(
     createdAt: q.createdAt,
     updatedAt: q.updatedAt,
     options: [...q.options].sort((a, b) => a.position - b.position).map((o) => ({ id: o.id, text: o.text, isCorrect: o.isCorrect, position: o.position })),
+    // Coding questions (admin only: hidden test cases are answer keys).
+    codeLanguages: q.codeLanguages,
+    starterCode: (q.starterCode ?? {}) as Record<string, string>,
+    sqlSetup: q.sqlSetup,
+    timeLimitSeconds: q.timeLimitSeconds,
+    memoryLimitMb: q.memoryLimitMb,
+    outputMatch: q.outputMatch,
+    testCases: q.testCases.map((t) => ({ input: t.input, expectedOutput: t.expectedOutput, isSample: t.isSample, weight: t.weight })),
   };
 }
 
-const questionInclude = { domain: true, options: true, _count: { select: { sessionQuestions: true } } } as const;
+export const questionInclude = {
+  domain: true,
+  options: true,
+  testCases: { orderBy: { position: 'asc' } },
+  _count: { select: { sessionQuestions: true } },
+} as const satisfies Prisma.QuestionInclude;
+
+/** Coding settings as stored (MCQs keep the defaults). Test cases are written separately. */
+function codingColumns(data: QuestionData) {
+  const coding = data.type === 'CODING';
+  return {
+    codeLanguages: coding ? data.codeLanguages : [],
+    starterCode: coding && Object.keys(data.starterCode).length ? (data.starterCode as Prisma.InputJsonValue) : Prisma.JsonNull,
+    sqlSetup: coding ? data.sqlSetup || null : null,
+    timeLimitSeconds: data.timeLimitSeconds,
+    memoryLimitMb: data.memoryLimitMb,
+    outputMatch: data.outputMatch,
+  };
+}
+
+const testCaseRows = (data: QuestionData) =>
+  data.type === 'CODING'
+    ? data.testCases.map((t, i) => ({ position: i + 1, input: t.input, expectedOutput: t.expectedOutput, isSample: t.isSample, weight: t.weight }))
+    : [];
 
 export async function createQuestion(data: QuestionData, adminId: string | null, tx: Tx = prisma) {
   const domainId = await domainIdFor(data.domainSlug, tx);
@@ -68,7 +98,9 @@ export async function createQuestion(data: QuestionData, adminId: string | null,
       externalRef: data.externalRef || null,
       contentHash: questionContentHash(data),
       createdById: adminId,
+      ...codingColumns(data),
       options: { create: data.options.map((o, i) => ({ text: o.text, isCorrect: o.isCorrect, position: i + 1 })) },
+      testCases: { create: testCaseRows(data) },
     },
     include: questionInclude,
   });
@@ -129,6 +161,10 @@ export async function updateQuestion(id: string, data: QuestionData, opts: { ack
         data: data.options.map((o, i) => ({ questionId: id, text: o.text, isCorrect: o.isCorrect, position: i + 1 })),
       });
     }
+    // Test cases and run settings stay editable after use (e.g. to fix a wrong expected output).
+    // Answers already marked keep their marks; an admin can re-run the tests on any answer.
+    await tx.questionTestCase.deleteMany({ where: { questionId: id } });
+    await tx.questionTestCase.createMany({ data: testCaseRows(data).map((t) => ({ ...t, questionId: id })) });
 
     return tx.question.update({
       where: { id },
@@ -144,6 +180,7 @@ export async function updateQuestion(id: string, data: QuestionData, opts: { ack
         isActive: data.isActive,
         externalRef: data.externalRef || null,
         contentHash: questionContentHash(data),
+        ...codingColumns(data),
       },
       include: questionInclude,
     });
@@ -330,8 +367,12 @@ export type BulkScope = { scope: 'domain'; domainSlug: string } | { scope: 'all'
 /** Questions in scope. `includeArchived` covers permanent deletion of everything in the scope. */
 async function scopeWhere(scope: BulkScope, tx: Tx, includeArchived = false): Promise<{ where: Prisma.QuestionWhereInput; domainIds: string[] | null; label: string }> {
   const archived = includeArchived ? {} : { archivedAt: null };
-  if (scope.scope === 'all') return { where: archived, domainIds: null, label: 'all domains' };
-  const d = await tx.domain.findUnique({ where: { slug: scope.domainSlug } });
+  if (scope.scope === 'all') {
+    // "All" means every domain of the current cluster; other clusters are never touched.
+    const domainIds = (await tx.domain.findMany({ where: { clusterId: currentClusterId() }, select: { id: true } })).map((d) => d.id);
+    return { where: { ...archived, domainId: { in: domainIds } }, domainIds, label: 'all domains' };
+  }
+  const d = await findClusterDomain(scope.domainSlug, tx);
   if (!d) throw unprocessable('Unknown domain', { fieldErrors: { domainSlug: 'Select a valid domain' } });
   return { where: { ...archived, domainId: d.id }, domainIds: [d.id], label: d.name };
 }
@@ -399,7 +440,7 @@ export interface AnalysedImportItem {
 /** Parse + validate + duplicate-check. Used identically by preview and commit. */
 export async function analyseImport(format: ImportFormat, content: string) {
   // Domains come from the database, so newly added domains can be imported into immediately.
-  const domains = await prisma.domain.findMany({ select: { slug: true, name: true }, orderBy: { name: 'asc' } });
+  const domains = await prisma.domain.findMany({ where: { clusterId: currentClusterId() }, select: { slug: true, name: true }, orderBy: { name: 'asc' } });
   const parsed = parseQuestionImport(format, content, domains);
   if (parsed.items.length > MAX_IMPORT_QUESTIONS) {
     return { fatalErrors: [`At most ${MAX_IMPORT_QUESTIONS} questions can be imported at once`], items: [] as AnalysedImportItem[] };
@@ -413,7 +454,12 @@ export async function analyseImport(format: ImportFormat, content: string) {
 
   const valid = items.filter((i) => i.status === 'valid');
   const existingHashes = new Set(
-    (await prisma.question.findMany({ where: { contentHash: { in: valid.map((i) => i.hash!) }, archivedAt: null }, select: { contentHash: true } })).map(
+    (
+      await prisma.question.findMany({
+        where: { contentHash: { in: valid.map((i) => i.hash!) }, archivedAt: null, domain: { clusterId: currentClusterId() } },
+        select: { contentHash: true },
+      })
+    ).map(
       (q) => q.contentHash,
     ),
   );
@@ -421,7 +467,7 @@ export async function analyseImport(format: ImportFormat, content: string) {
   const existingRefs = new Set(
     (
       await prisma.question.findMany({
-        where: { externalRef: { in: refs } },
+        where: { externalRef: { in: refs }, domain: { clusterId: currentClusterId() } },
         select: { externalRef: true, domain: { select: { slug: true } } },
       })
     ).map((q) => `${q.domain.slug}|${q.externalRef}`),

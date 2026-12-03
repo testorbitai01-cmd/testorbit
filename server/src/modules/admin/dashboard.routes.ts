@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { currentClusterId } from '../../lib/cluster.js';
 import { Prisma, prisma } from '../../lib/prisma.js';
 
 export const dashboardRouter = Router();
@@ -28,31 +29,36 @@ dashboardRouter.get('/', async (req, res) => {
   const { tz, days } = querySchema.parse(req.query);
   const since = new Date(Date.now() - days * 86_400_000);
   const FINAL = Prisma.sql`('SUBMITTED','EXPIRED','TERMINATED')`;
+  // Everything on the dashboard belongs to the selected cluster.
+  const clusterId = currentClusterId();
+  const IN_CLUSTER = Prisma.sql`"studentId" IN (SELECT id FROM "Student" WHERE "clusterId" = ${clusterId})`;
+  const sessionWhere = { student: { clusterId } };
 
   const [students, totalSessions, byStatus, pendingReentry, pendingCoding, avg, registrations, started, finished, buckets, byDomain] = await Promise.all([
-    prisma.student.count({ where: { archivedAt: null } }),
-    prisma.assessmentSession.count(),
-    prisma.assessmentSession.groupBy({ by: ['status'], _count: { _all: true } }),
-    prisma.reentryRequest.count({ where: { status: 'PENDING' } }),
-    prisma.assessmentSession.count({ where: { evaluationStatus: 'PENDING_MANUAL_REVIEW' } }),
+    prisma.student.count({ where: { archivedAt: null, clusterId } }),
+    prisma.assessmentSession.count({ where: sessionWhere }),
+    prisma.assessmentSession.groupBy({ by: ['status'], where: sessionWhere, _count: { _all: true } }),
+    prisma.reentryRequest.count({ where: { status: 'PENDING', student: { clusterId } } }),
+    prisma.assessmentSession.count({ where: { ...sessionWhere, evaluationStatus: 'PENDING_MANUAL_REVIEW' } }),
     prisma.$queryRaw<{ avg: number | null; n: number }[]>`
       SELECT AVG("mcqScore" / NULLIF("mcqMaxScore", 0) * 100)::float AS avg, COUNT(*)::int AS n
-      FROM "AssessmentSession" WHERE status::text IN ${FINAL} AND "mcqMaxScore" > 0`,
+      FROM "AssessmentSession" WHERE status::text IN ${FINAL} AND "mcqMaxScore" > 0 AND ${IN_CLUSTER}`,
     prisma.$queryRaw<DayRow[]>`
       SELECT to_char(date_trunc('day', "createdAt" AT TIME ZONE ${tz}), 'YYYY-MM-DD') AS day, COUNT(*)::int AS n
-      FROM "Student" WHERE "createdAt" >= ${since} GROUP BY 1 ORDER BY 1`,
+      FROM "Student" WHERE "createdAt" >= ${since} AND "clusterId" = ${clusterId} GROUP BY 1 ORDER BY 1`,
     prisma.$queryRaw<DayRow[]>`
       SELECT to_char(date_trunc('day', "startedAt" AT TIME ZONE ${tz}), 'YYYY-MM-DD') AS day, COUNT(*)::int AS n
-      FROM "AssessmentSession" WHERE "startedAt" >= ${since} GROUP BY 1 ORDER BY 1`,
+      FROM "AssessmentSession" WHERE "startedAt" >= ${since} AND ${IN_CLUSTER} GROUP BY 1 ORDER BY 1`,
     prisma.$queryRaw<DayRow[]>`
       SELECT to_char(date_trunc('day', "finalizedAt" AT TIME ZONE ${tz}), 'YYYY-MM-DD') AS day, COUNT(*)::int AS n
-      FROM "AssessmentSession" WHERE "finalizedAt" >= ${since} AND status::text IN ('SUBMITTED','EXPIRED') GROUP BY 1 ORDER BY 1`,
+      FROM "AssessmentSession" WHERE "finalizedAt" >= ${since} AND status::text IN ('SUBMITTED','EXPIRED') AND ${IN_CLUSTER} GROUP BY 1 ORDER BY 1`,
     prisma.$queryRaw<{ bucket: number; n: number }[]>`
       SELECT LEAST(GREATEST(FLOOR("mcqScore" / "mcqMaxScore" * 10), 0), 9)::int AS bucket, COUNT(*)::int AS n
-      FROM "AssessmentSession" WHERE status::text IN ${FINAL} AND "mcqMaxScore" > 0 GROUP BY 1 ORDER BY 1`,
+      FROM "AssessmentSession" WHERE status::text IN ${FINAL} AND "mcqMaxScore" > 0 AND ${IN_CLUSTER} GROUP BY 1 ORDER BY 1`,
     prisma.$queryRaw<{ name: string; students: number; sessions: number }[]>`
       SELECT d.name, COUNT(DISTINCT s.id)::int AS students, COUNT(a.id)::int AS sessions
       FROM "Domain" d LEFT JOIN "Student" s ON s."domainId" = d.id LEFT JOIN "AssessmentSession" a ON a."studentId" = s.id
+      WHERE d."clusterId" = ${clusterId}
       GROUP BY d.name ORDER BY d.name`,
   ]);
 

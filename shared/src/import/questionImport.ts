@@ -9,6 +9,7 @@
  * Every parser produces ImportItems that carry a human-readable reference
  * (row / block line number) so admins can locate errors in their source file.
  */
+import type { CodeLanguage } from '../coding.js';
 import { DOMAINS } from '../constants.js';
 import { MAX_OPTIONS, questionInputSchema, type QuestionData } from '../schemas/question.js';
 import { parseCsv } from './csv.js';
@@ -47,6 +48,68 @@ export interface FriendlyQuestionRow {
   explanation?: unknown;
   externalId?: unknown;
   id?: unknown;
+  // Coding questions (JSON import): languages, starter code, limits and test cases.
+  languages?: unknown;
+  starterCode?: unknown;
+  sqlSetup?: unknown;
+  timeLimitSeconds?: unknown;
+  memoryLimitMb?: unknown;
+  outputMatch?: unknown;
+  testCases?: unknown;
+}
+
+/** "Python 3" / "python" / "py" / "C++" … → our language key. */
+const LANGUAGE_ALIASES: Record<string, CodeLanguage> = {
+  python: 'python3',
+  python3: 'python3',
+  py: 'python3',
+  java: 'java',
+  c: 'c',
+  cpp: 'cpp',
+  'c++': 'cpp',
+  csharp: 'csharp',
+  'c#': 'csharp',
+  cs: 'csharp',
+  ruby: 'ruby',
+  rb: 'ruby',
+  r: 'r',
+  sql: 'sql',
+  sqlite: 'sql',
+  kotlin: 'kotlin',
+  kt: 'kotlin',
+  javascript: 'javascript',
+  js: 'javascript',
+  node: 'javascript',
+  typescript: 'typescript',
+  ts: 'typescript',
+  html: 'html',
+  xml: 'xml',
+};
+const languageKey = (v: unknown) => (typeof v === 'string' ? (LANGUAGE_ALIASES[v.trim().toLowerCase().replace(/\s+/g, '')] ?? v.trim().toLowerCase()) : v);
+
+/** Coding fields of a JSON row, leniently named (only the fields present are returned). */
+function codingFields(row: FriendlyQuestionRow): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (row.languages !== undefined) out.codeLanguages = (Array.isArray(row.languages) ? row.languages : String(row.languages).split(',')).map(languageKey).filter((l) => l !== '');
+  if (row.starterCode && typeof row.starterCode === 'object' && !Array.isArray(row.starterCode)) {
+    out.starterCode = Object.fromEntries(Object.entries(row.starterCode as Record<string, unknown>).map(([k, v]) => [languageKey(k), v]));
+  }
+  if (row.sqlSetup !== undefined) out.sqlSetup = row.sqlSetup;
+  if (row.timeLimitSeconds !== undefined) out.timeLimitSeconds = row.timeLimitSeconds;
+  if (row.memoryLimitMb !== undefined) out.memoryLimitMb = row.memoryLimitMb;
+  if (row.outputMatch !== undefined) out.outputMatch = typeof row.outputMatch === 'string' ? row.outputMatch.toUpperCase() : row.outputMatch;
+  if (Array.isArray(row.testCases)) {
+    out.testCases = row.testCases.map((t) => {
+      const r = (t && typeof t === 'object' ? t : {}) as Record<string, unknown>;
+      return {
+        input: r.input ?? r.stdin ?? '',
+        expectedOutput: r.expectedOutput ?? r.expected_output ?? r.output ?? r.expected,
+        isSample: r.isSample ?? r.sample ?? false,
+        weight: r.weight ?? 1,
+      };
+    });
+  }
+  return out;
 }
 
 export const CSV_COLUMNS = [
@@ -140,6 +203,7 @@ export function normalizeFriendlyRow(row: FriendlyQuestionRow, domains: readonly
     explanation: str(row.explanation) ?? null,
     isActive: true,
     externalRef: str(row.externalId) ?? str(row.id) ?? null,
+    ...(type === 'CODING' ? codingFields(row) : {}),
   };
 
   const parsed = questionInputSchema.safeParse(candidate);
@@ -188,6 +252,12 @@ export function parseQuestionsJson(input: string, domains: readonly ImportDomain
       ...r,
       negativeMarks: r.negativeMarks ?? r.negative_marks,
       externalId: r.externalId ?? r.external_id ?? r.id,
+      starterCode: r.starterCode ?? r.starter_code,
+      sqlSetup: r.sqlSetup ?? r.sql_setup,
+      timeLimitSeconds: r.timeLimitSeconds ?? r.time_limit_seconds ?? r.timeLimit,
+      memoryLimitMb: r.memoryLimitMb ?? r.memory_limit_mb ?? r.memoryLimit,
+      outputMatch: r.outputMatch ?? r.output_match,
+      testCases: r.testCases ?? r.test_cases ?? r.tests,
     }, domains);
     result.items.push({ ref, question, errors });
   });

@@ -14,6 +14,13 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
  */
 export function csrfProtection(req: Request, _res: Response, next: NextFunction) {
   if (SAFE_METHODS.has(req.method)) return next();
+  // The HTML preview is a plain form post into a sandboxed iframe (it cannot add a header). It
+  // changes nothing; it must still come from this site (SameSite cookie + Origin required).
+  if (req.method === 'POST' && req.path === '/code-preview') {
+    const origin = req.get('origin');
+    if (!origin || (origin !== env.appOrigin && !isSameHost(origin, req))) throw forbidden('Cross-origin request rejected', 'CSRF_FAILED');
+    return next();
+  }
   if (req.get(CSRF_HEADER) !== '1') {
     throw forbidden('Missing request verification header', 'CSRF_FAILED');
   }

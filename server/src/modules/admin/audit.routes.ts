@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { auditLogQuerySchema } from '@test-orbit/shared';
+import { currentClusterId } from '../../lib/cluster.js';
 import { Prisma, prisma } from '../../lib/prisma.js';
 
 export const auditRouter = Router();
@@ -9,7 +10,10 @@ auditRouter.get('/', async (req, res) => {
   const createdAt: Prisma.DateTimeFilter = {};
   if (q.from) createdAt.gte = new Date(`${q.from}T00:00:00.000Z`);
   if (q.to) createdAt.lte = new Date(`${q.to}T23:59:59.999Z`);
+  // The selected cluster's entries, plus account-level ones (sign-ins, admin users) that belong to no cluster.
+  const inCluster: Prisma.AdminAuditLogWhereInput = { OR: [{ clusterId: currentClusterId() }, { clusterId: null }] };
   const where: Prisma.AdminAuditLogWhereInput = {
+    ...inCluster,
     ...(q.action ? { action: q.action } : {}),
     ...(q.entityType ? { entityType: q.entityType } : {}),
     ...(q.adminId ? { adminId: q.adminId } : {}),
@@ -24,7 +28,7 @@ auditRouter.get('/', async (req, res) => {
       skip: (q.page - 1) * q.pageSize,
       take: q.pageSize,
     }),
-    prisma.adminAuditLog.findMany({ distinct: ['action'], select: { action: true }, orderBy: { action: 'asc' } }),
+    prisma.adminAuditLog.findMany({ where: inCluster, distinct: ['action'], select: { action: true }, orderBy: { action: 'asc' } }),
   ]);
   res.json({
     items: items.map((a) => ({

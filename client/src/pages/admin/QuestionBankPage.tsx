@@ -25,6 +25,7 @@ import { useAdminDomains, type DomainOption } from '@/hooks/useDomains';
 import { ApiError, api, errorMessage } from '@/services/api';
 import type { Paged, QuestionRecord } from '@/types/api';
 import { cn, fmtMarks } from '@/utils/format';
+import { CodingQuestionFields, emptyCodingDraft } from './components/CodingQuestionFields';
 import { BulkQuestionDialog, QuestionRemovalDialog, ReadinessImpactDialog, readinessImpactOf, type PoolImpact, type RemovalMode } from './components/QuestionRemoval';
 
 /** Everything derived from the question bank: lists, pool counts, paper readiness, domain counts. */
@@ -193,7 +194,11 @@ export function QuestionBankPage() {
                       <p className="line-clamp-2 whitespace-pre-wrap text-sm text-ink">{r.text}</p>
                       <p className="mt-1 text-xs text-ink-subtle">
                         {r.externalRef && <span className="mr-2 font-mono">{r.externalRef}</span>}
-                        {r.type === 'MCQ' ? `${r.options.length} options · key ${String.fromCharCode(65 + r.options.findIndex((o) => o.isCorrect))}` : 'Coding'}
+                        {r.type === 'MCQ'
+                          ? `${r.options.length} options · key ${String.fromCharCode(65 + r.options.findIndex((o) => o.isCorrect))}`
+                          : r.testCases?.length
+                            ? `Coding · ${r.testCases.length} test case(s), auto-marked`
+                            : 'Coding · reviewed manually'}
                         {r.usageCount > 0 && ` · used in ${r.usageCount} session(s)`}
                       </p>
                     </div>
@@ -306,6 +311,7 @@ const emptyDraft = (domainSlug = ''): Draft => ({
   explanation: '',
   isActive: true,
   externalRef: '',
+  ...emptyCodingDraft(),
 });
 
 function QuestionDialog({
@@ -351,6 +357,13 @@ function QuestionDialog({
         explanation: question.explanation ?? '',
         isActive: question.isActive,
         externalRef: question.externalRef ?? '',
+        codeLanguages: question.codeLanguages ?? [],
+        starterCode: question.starterCode ?? {},
+        sqlSetup: question.sqlSetup ?? null,
+        timeLimitSeconds: question.timeLimitSeconds ?? emptyCodingDraft().timeLimitSeconds,
+        memoryLimitMb: question.memoryLimitMb ?? emptyCodingDraft().memoryLimitMb,
+        outputMatch: question.outputMatch ?? 'TRIM',
+        testCases: question.testCases ?? [],
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reset only when a different question is opened
   }, [question]);
@@ -387,6 +400,8 @@ function QuestionDialog({
       ...draft,
       options: draft.type === 'MCQ' ? draft.options : [],
       negativeMarks: draft.type === 'MCQ' ? draft.negativeMarks : 0,
+      // Coding settings belong to coding questions only.
+      ...(draft.type === 'MCQ' ? emptyCodingDraft() : {}),
     };
     const parsed = questionInputSchema.safeParse(body);
     if (!parsed.success) {
@@ -409,7 +424,7 @@ function QuestionDialog({
       <Dialog
         open={Boolean(question)}
         onClose={onClose}
-        size="lg"
+        size={draft.type === 'CODING' ? 'xl' : 'lg'}
         title={editing ? 'Edit question' : 'New question'}
         description={locked ? `Used in ${editing!.usageCount} assessment(s): wording, explanation, difficulty and status can change; scoring fields are locked.` : undefined}
         footer={
@@ -526,6 +541,9 @@ function QuestionDialog({
               )}
             </fieldset>
           )}
+          {draft.type === 'CODING' && (
+            <CodingQuestionFields value={{ ...draft, sqlSetup: draft.sqlSetup ?? null }} onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))} errors={errors} />
+          )}
           <div className="grid gap-4 sm:grid-cols-4">
             <Field label="Marks" required error={errors.marks}>
               {({ id }) => (
@@ -626,7 +644,26 @@ const TEMPLATES: Record<ImportFormat, { file: string; mime: string; body: string
             type: 'CODING',
             difficulty: 'HARD',
             marks: 10,
-            question: 'Write a SQL query returning the top 3 customers by revenue.',
+            question: 'Write a SQL query returning the names of the top 2 customers by revenue, highest first.',
+            languages: ['sql'],
+            sqlSetup: "CREATE TABLE customers(name TEXT, revenue INT);\nINSERT INTO customers VALUES ('Asha', 500), ('Ravi', 900), ('Meera', 700);",
+            testCases: [{ input: '', expectedOutput: 'Ravi\nMeera', isSample: true }],
+          },
+          {
+            externalId: 'AIML-E-002',
+            domain: 'AI/ML',
+            section: 'E',
+            type: 'CODING',
+            difficulty: 'EASY',
+            marks: 10,
+            question: 'Read two integers from standard input and print their sum.',
+            languages: ['python3', 'java', 'c', 'cpp'],
+            timeLimitSeconds: 2,
+            testCases: [
+              { input: '2 3', expectedOutput: '5', isSample: true },
+              { input: '-4 10', expectedOutput: '6', weight: 2 },
+              { input: '1000000 2000000', expectedOutput: '3000000', weight: 2 },
+            ],
           },
         ],
       },

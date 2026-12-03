@@ -188,11 +188,12 @@ export type EventAction = (typeof EVENT_ACTIONS)[number];
  *  • TAB_SWITCH — warning; after `tabSwitchMaxWarnings` warnings the next one
  *                 terminates the session and flags it for admin review
  *  • GENERAL    — same, with `generalMaxWarnings` (shared counter for all GENERAL events)
- *  • WARN_ONLY  — warning shown and recorded, never terminates (default for the
- *                 imperfect on-device face/speech detections)
+ *  • ONE_WARNING — one warning; the next event of the SAME type terminates (own counter per
+ *                 event type, e.g. multiple faces)
+ *  • WARN_ONLY  — warning shown and recorded, never terminates
  *  • LOG_ONLY   — recorded silently
  */
-export const EVENT_RULE_GROUPS = ['TAB_SWITCH', 'GENERAL', 'WARN_ONLY', 'LOG_ONLY'] as const;
+export const EVENT_RULE_GROUPS = ['TAB_SWITCH', 'GENERAL', 'ONE_WARNING', 'WARN_ONLY', 'LOG_ONLY'] as const;
 export type EventRuleGroup = (typeof EVENT_RULE_GROUPS)[number];
 
 export const REENTRY_STATUSES = ['PENDING', 'APPROVED', 'REJECTED', 'USED', 'CANCELLED'] as const;
@@ -212,3 +213,9 @@ export type AdminRole = (typeof ADMIN_ROLES)[number];
 
 /** Header every state-changing request must carry (CSRF defence; see server/src/middleware/csrf.ts). */
 export const CSRF_HEADER = 'x-test-orbit-request';
+
+/** Header naming the cluster (workspace) an admin or public student request belongs to. */
+export const CLUSTER_HEADER = 'x-test-orbit-cluster';
+/** The cluster created by the clusters migration; it holds pre-existing data and is served at the site root. */
+export const DEFAULT_CLUSTER_ID = 'cluster_default';
+export const DEFAULT_CLUSTER_SLUG = 'default';

@@ -1,5 +1,6 @@
 import type {
   AdminRole,
+  CodeLanguage,
   ClientEventType,
   Difficulty,
   EducationLevel,
@@ -8,8 +9,10 @@ import type {
   EventRuleGroup,
   GradeType,
   MonitoringSettings,
+  OutputMatchMode,
   ProctoringEventType,
   QuestionType,
+  RunVerdict,
   ReentryStatus,
   SectionKey,
   SessionStatus,
@@ -101,11 +104,41 @@ export interface AssessmentQuestion {
   marks: number;
   negativeMarks: number;
   options: { id: string; text: string }[];
+  /** Coding questions only. Hidden test cases are never sent — only how many there are. */
+  coding?: CodingQuestionView;
+}
+
+export interface CodingQuestionView {
+  languages: CodeLanguage[];
+  starterCode: Partial<Record<CodeLanguage, string>>;
+  sqlSetup: string | null;
+  samples: { input: string; expectedOutput: string }[];
+  hiddenTestCount: number;
+  timeLimitSeconds: number | null;
+  memoryLimitMb: number | null;
+  runsUsed: number;
+}
+
+/** One test case result from a "Run" (or a custom input when expectedOutput is null). */
+export interface RunResult {
+  index: number;
+  isSample: boolean;
+  weight: number;
+  verdict: RunVerdict;
+  statusText: string;
+  input: string;
+  expectedOutput: string | null;
+  stdout: string;
+  stderr: string;
+  compileOutput: string;
+  timeMs: number | null;
+  memoryKb: number | null;
 }
 
 export interface SavedAnswer {
   selectedOptionId: string | null;
   answerText: string | null;
+  language?: string | null;
   clientSeq: number;
   savedAt: string;
 }
@@ -135,6 +168,7 @@ export interface AssessmentView {
     warnings: { TAB_SWITCH: number; GENERAL: number };
   };
   heartbeatIntervalSeconds?: number;
+  codeRunner?: { enabled: boolean; maxRunsPerQuestion: number };
 }
 
 export interface EventResult {
@@ -174,6 +208,13 @@ export interface AdminUser {
   mustChangePassword: boolean;
 }
 
+/** What the admin layout passes to every admin page: the signed-in admin plus the selected cluster. */
+export interface AdminOutletContext extends AdminUser {
+  /** Slug of the cluster every admin page works in. */
+  cluster: string;
+  switchCluster: (slug: string, to?: string) => void;
+}
+
 export interface QuestionRecord {
   id: string;
   domain: { slug: string; name: string };
@@ -190,6 +231,14 @@ export interface QuestionRecord {
   createdAt: string;
   updatedAt: string;
   options: { id: string; text: string; isCorrect: boolean; position: number }[];
+  // Coding questions
+  codeLanguages: CodeLanguage[];
+  starterCode: Partial<Record<CodeLanguage, string>>;
+  sqlSetup: string | null;
+  timeLimitSeconds: number;
+  memoryLimitMb: number;
+  outputMatch: OutputMatchMode;
+  testCases: { input: string; expectedOutput: string; isSample: boolean; weight: number }[];
 }
 
 export interface PaperRecord {
@@ -267,6 +316,14 @@ export interface SessionQuestionDetail {
   answered: boolean;
   selectedOptionId: string | null;
   answerText: string | null;
+  /** Coding: answer language, runs used during the assessment and automatic marking. */
+  language?: string | null;
+  runCount?: number;
+  autoEvaluation?: {
+    status: 'PENDING' | 'DONE' | 'FAILED';
+    attempts: number;
+    result: { error?: string; language?: string; passed?: number; total?: number; marksAwarded?: number; evaluatedAt?: string; tests?: RunResult[] } | null;
+  } | null;
   savedAt: string | null;
   isCorrect: boolean | null;
   marksAwarded: number | null;

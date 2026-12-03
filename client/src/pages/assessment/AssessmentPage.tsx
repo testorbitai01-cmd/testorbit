@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CameraOff, CheckCircle2, ChevronLeft, ChevronRight, CloudOff, Loader2, Send, WifiOff, XCircle } from 'lucide-react';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
 import { formatDuration, type ClientEventType } from '@test-orbit/shared';
+import { useStudentPath } from '@/components/ClusterScope';
 import { LogoMark } from '@/components/Logo';
 import { Button } from '@/components/ui/Button';
 import { Dialog } from '@/components/ui/Dialog';
@@ -21,9 +22,11 @@ import { WARNING_MESSAGES, WarningCenter, useWarnings } from '@/proctoring/Warni
 import type { AssessmentQuestion, AssessmentView, EventResult, SessionInfo } from '@/types/api';
 import { cn, fmtTime } from '@/utils/format';
 import { CodeEditor } from './CodeEditor';
+import { CodingPanel } from './CodingPanel';
 
 export function AssessmentPage() {
   const { sessionId = '' } = useParams();
+  const to = useStudentPath();
   const view = useQuery({
     queryKey: ['assessment', sessionId],
     queryFn: () => api.get<AssessmentView>(`/assessment/${sessionId}`),
@@ -35,7 +38,7 @@ export function AssessmentPage() {
 
   if (view.isLoading) return <LoadingState label="Loading your assessment…" />;
   if (view.error) {
-    if (view.error instanceof ApiError && view.error.status === 401) return <Navigate to="/" replace state={{ signedOut: true }} />;
+    if (view.error instanceof ApiError && view.error.status === 401) return <Navigate to={to('/')} replace state={{ signedOut: true }} />;
     return (
       <div className="mx-auto max-w-xl py-16">
         <ErrorState error={view.error} onRetry={() => void view.refetch()} title="Could not load your assessment" />
@@ -43,8 +46,8 @@ export function AssessmentPage() {
     );
   }
   const data = view.data!;
-  if (data.session.status === 'SUBMITTED' || data.session.status === 'EXPIRED') return <Navigate to={`/assessment/${sessionId}/submitted`} replace />;
-  if (data.session.status !== 'IN_PROGRESS' || !data.questions) return <Navigate to="/session-status" replace />;
+  if (data.session.status === 'SUBMITTED' || data.session.status === 'EXPIRED') return <Navigate to={to(`/assessment/${sessionId}/submitted`)} replace />;
+  if (data.session.status !== 'IN_PROGRESS' || !data.questions) return <Navigate to={to('/session-status')} replace />;
   return <ExamRoom key={`${sessionId}-${data.serverNow}`} view={data} />;
 }
 
@@ -53,6 +56,7 @@ function ExamRoom({ view }: { view: AssessmentView }) {
   const questions = view.questions!;
   const sections = view.sections!;
   const navigate = useNavigate();
+  const to = useStudentPath();
   const qc = useQueryClient();
   const toast = useToast();
   const rules = view.proctoring?.eventRules;
@@ -86,9 +90,9 @@ function ExamRoom({ view }: { view: AssessmentView }) {
         }
       }
       qc.removeQueries({ queryKey: ['assessment', sessionId] });
-      navigate(s === 'SUBMITTED' || s === 'EXPIRED' ? `/assessment/${sessionId}/submitted` : '/session-status', { replace: true });
+      navigate(to(s === 'SUBMITTED' || s === 'EXPIRED' ? `/assessment/${sessionId}/submitted` : '/session-status'), { replace: true });
     },
-    [navigate, qc, sessionId],
+    [navigate, qc, sessionId, to],
   );
 
   // Stop every camera/microphone track when the exam room unmounts.
@@ -342,7 +346,15 @@ function ExamRoom({ view }: { view: AssessmentView }) {
               <QuestionSaveState state={sync$.states[current.id]} answered={isAnswered(sync$.answers[current.id])} />
             </div>
             <div className="px-6 py-6">
-              <QuestionBody question={current} answer={sync$.answers[current.id]} onMcq={sync$.setMcqAnswer} onText={sync$.setTextAnswer} disabled={submitting} />
+              <QuestionBody
+                sessionId={sessionId}
+                runner={view.codeRunner ?? { enabled: false, maxRunsPerQuestion: 0 }}
+                question={current}
+                answer={sync$.answers[current.id]}
+                onMcq={sync$.setMcqAnswer}
+                onText={sync$.setTextAnswer}
+                disabled={submitting}
+              />
             </div>
             <div className="flex items-center justify-between gap-3 border-t border-line px-6 py-4">
               <Button variant="secondary" onClick={() => go(index - 1)} disabled={index === 0} icon={<ChevronLeft className="size-4" />}>
@@ -413,16 +425,20 @@ function ExamRoom({ view }: { view: AssessmentView }) {
 }
 
 function QuestionBody({
+  sessionId,
+  runner,
   question,
   answer,
   onMcq,
   onText,
   disabled,
 }: {
+  sessionId: string;
+  runner: { enabled: boolean; maxRunsPerQuestion: number };
   question: AssessmentQuestion;
-  answer: { selectedOptionId: string | null; answerText: string | null } | undefined;
+  answer: { selectedOptionId: string | null; answerText: string | null; language?: string | null } | undefined;
   onMcq: (qid: string, optionId: string | null) => void;
-  onText: (qid: string, text: string) => void;
+  onText: (qid: string, text: string, language?: string | null) => void;
   disabled: boolean;
 }) {
   return (
@@ -465,6 +481,16 @@ function QuestionBody({
               </button>
             )}
           </fieldset>
+        ) : question.coding ? (
+          <CodingPanel
+            key={question.id}
+            sessionId={sessionId}
+            question={question}
+            answer={answer}
+            runner={runner}
+            disabled={disabled}
+            onChange={(code, language) => onText(question.id, code, language)}
+          />
         ) : (
           <CodeEditor label={`Answer for question ${question.position}`} value={answer?.answerText ?? ''} onChange={(v) => onText(question.id, v)} disabled={disabled} />
         )}

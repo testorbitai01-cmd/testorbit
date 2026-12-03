@@ -4,6 +4,7 @@ import {
   type Registration,
   type SessionStatus,
 } from '@test-orbit/shared';
+import { currentClusterId, findClusterDomain } from '../../lib/cluster.js';
 import { conflict, notFound, unprocessable } from '../../lib/errors.js';
 import { Prisma, num, prisma, type Tx } from '../../lib/prisma.js';
 import { getSettings } from '../../lib/settings.js';
@@ -17,11 +18,20 @@ const DUPLICATE_LABELS: Record<DuplicateField, string> = {
   personalEmail: 'personal email',
 };
 
-/** Which of the identifying fields already belong to another student (emails are checked across both columns). */
-export async function findDuplicateFields(input: Pick<Registration, DuplicateField>, excludeStudentId?: string, tx: Tx = prisma): Promise<DuplicateField[]> {
+/**
+ * Which of the identifying fields already belong to another student of the same cluster
+ * (emails are checked across both columns). Different clusters may hold the same values.
+ */
+export async function findDuplicateFields(
+  input: Pick<Registration, DuplicateField>,
+  excludeStudentId?: string,
+  tx: Tx = prisma,
+  clusterId = currentClusterId(),
+): Promise<DuplicateField[]> {
   const emails = [input.collegeEmail, input.personalEmail];
   const matches = await tx.student.findMany({
     where: {
+      clusterId,
       ...(excludeStudentId ? { id: { not: excludeStudentId } } : {}),
       OR: [
         { registrationNumber: input.registrationNumber },
@@ -53,8 +63,9 @@ function duplicateError(fields: DuplicateField[]) {
   );
 }
 
+/** Register in the cluster of the link the student used. */
 export async function registerStudent(input: Registration) {
-  const domain = await prisma.domain.findUnique({ where: { slug: input.domainSlug } });
+  const domain = await findClusterDomain(input.domainSlug);
   if (!domain || !domain.isActive) throw unprocessable('The selected assessment domain is not available', { fieldErrors: { domainSlug: 'Not available' } });
 
   const duplicates = await findDuplicateFields(input);
@@ -87,6 +98,7 @@ export async function registerStudent(input: Registration) {
         location: input.location,
         department: input.department,
         yearOfPassing: input.yearOfPassing,
+        clusterId: domain.clusterId,
         domainId: domain.id,
         education: { create: education },
       },
@@ -169,7 +181,7 @@ export async function changeDomain(studentId: string, domainSlug: string) {
     if (student.domainLockedAt || student._count.sessions > 0) {
       throw conflict('Your domain cannot be changed after the assessment has started', undefined, 'DOMAIN_LOCKED');
     }
-    const domain = await tx.domain.findUnique({ where: { slug: domainSlug } });
+    const domain = await tx.domain.findUnique({ where: { clusterId_slug: { clusterId: student.clusterId, slug: domainSlug } } });
     if (!domain || !domain.isActive) throw unprocessable('The selected assessment domain is not available');
     return tx.student.update({ where: { id: studentId }, data: { domainId: domain.id } });
   });

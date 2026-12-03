@@ -154,14 +154,18 @@ model AdminAuditLog {
   details    Json?
   ipAddress  String?
   userAgent  String?
+  /// The cluster the change belongs to; null for account-level events (sign-in, admin users).
+  clusterId  String?
   createdAt  DateTime   @default(now()) @db.Timestamptz(3)
 
+  @@index([clusterId, createdAt])
   @@index([createdAt])
   @@index([entityType, entityId])
   @@index([adminId])
   @@index([action])
 }
 
+/// Settings are stored per cluster under the key "cluster:<clusterId>".
 model SystemSetting {
   key         String   @id
   value       Json
@@ -169,12 +173,30 @@ model SystemSetting {
   updatedAt   DateTime @updatedAt @db.Timestamptz(3)
 }
 
+// ───────────────────────────── Clusters ─────────────────────────────
+
+/// A separate workspace (one per college / drive) with its own domains, questions, papers,
+/// students, assessments, reports, audit trail and settings. Students reach a cluster through
+/// its own link (/c/<slug>); the default cluster is also served at the site root.
+model Cluster {
+  id        String   @id @default(cuid())
+  slug      String   @unique
+  name      String   @unique
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  domains  Domain[]
+  students Student[]
+}
+
 // ───────────────────────────── Students ─────────────────────────────
 
 model Domain {
   id        String   @id @default(cuid())
-  slug      String   @unique
-  name      String   @unique
+  clusterId String   @default("cluster_default")
+  cluster   Cluster  @relation(fields: [clusterId], references: [id], onDelete: Restrict)
+  slug      String
+  name      String
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now()) @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @db.Timestamptz(3)
@@ -182,15 +204,21 @@ model Domain {
   students  Student[]
   questions Question[]
   papers    QuestionPaper[]
+
+  @@unique([clusterId, slug])
+  @@unique([clusterId, name])
 }
 
 model Student {
   id                     String    @id @default(cuid())
+  /// Always the cluster of the student's domain.
+  clusterId              String    @default("cluster_default")
+  cluster                Cluster   @relation(fields: [clusterId], references: [id], onDelete: Restrict)
   fullName               String
-  registrationNumber     String    @unique
-  mobileNumber           String    @unique
-  collegeEmail           String    @unique
-  personalEmail          String    @unique
+  registrationNumber     String
+  mobileNumber           String
+  collegeEmail           String
+  personalEmail          String
   collegeName            String
   location               String
   department             String
@@ -214,6 +242,10 @@ model Student {
   events         ProctoringEvent[]
   reentries      ReentryRequest[]
 
+  @@unique([clusterId, registrationNumber])
+  @@unique([clusterId, mobileNumber])
+  @@unique([clusterId, collegeEmail])
+  @@unique([clusterId, personalEmail])
   @@index([fullName])
   @@index([collegeName])
   @@index([department])
@@ -303,12 +335,40 @@ model Question {
   createdAt     DateTime     @default(now()) @db.Timestamptz(3)
   updatedAt     DateTime     @updatedAt @db.Timestamptz(3)
 
+  // ── Coding questions (shared/src/coding.ts) ──
+  /// Languages students may answer in; empty = every language.
+  codeLanguages    String[] @default([])
+  /// Starting code per language: { "python3": "...", ... }.
+  starterCode      Json?
+  /// SQL questions: schema + data run before every test.
+  sqlSetup         String?
+  timeLimitSeconds Float    @default(3)
+  memoryLimitMb    Int      @default(256)
+  /// TRIM | EXACT | IGNORE_WHITESPACE | NUMBERS
+  outputMatch      String   @default("TRIM")
+
   options          QuestionOption[]
+  testCases        QuestionTestCase[]
   sessionQuestions SessionQuestion[]
 
   @@unique([domainId, externalRef])
   @@index([domainId, section, type, isActive])
   @@index([contentHash])
+}
+
+/// Input / expected output pair a coding answer is run against. Sample cases are shown to students.
+model QuestionTestCase {
+  id             String   @id @default(cuid())
+  questionId     String
+  question       Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  position       Int
+  input          String   @default("")
+  expectedOutput String
+  isSample       Boolean  @default(false)
+  /// Share of the question's marks relative to the other test cases.
+  weight         Int      @default(1)
+
+  @@index([questionId])
 }
 
 model QuestionOption {
@@ -447,12 +507,21 @@ model SessionQuestion {
   evaluatedBy      AdminUser?        @relation("EvaluatedBy", fields: [evaluatedById], references: [id], onDelete: SetNull)
   evaluatedAt      DateTime?         @db.Timestamptz(3)
   evaluatorComment String?
+  /// Coding: how many times the student pressed "Run".
+  runCount         Int               @default(0)
+  /// Coding auto-marking against the test cases: PENDING | DONE | FAILED (null = marked by a reviewer).
+  autoEvalStatus   String?
+  /// Per-test results of the last automatic evaluation.
+  autoEvalResult   Json?
+  autoEvalAttempts Int               @default(0)
+  autoEvalNextAt   DateTime?         @db.Timestamptz(3)
 
   answer StudentAnswer?
 
   @@unique([sessionId, position])
   @@unique([sessionId, questionId])
   @@index([questionId])
+  @@index([autoEvalStatus, autoEvalNextAt])
 }
 
 model StudentAnswer {
@@ -465,6 +534,8 @@ model StudentAnswer {
   /// question's deletion; the id is then resolved against SessionQuestion.questionSnapshot.
   selectedOptionId  String?
   answerText        String?
+  /// Coding answers: the language the code is written in (shared/src/coding.ts).
+  language          String?
   /// Monotonic client sequence; older saves can never overwrite newer ones.
   clientSeq         BigInt
   firstSavedAt      DateTime          @default(now()) @db.Timestamptz(3)

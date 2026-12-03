@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { useStudentCluster } from '@/components/ClusterScope';
 import { api } from '@/services/api';
 
 /** Domains live in the database (Admin → Domains); the UI never hard-codes the list. */
@@ -31,11 +32,12 @@ export function useAdminDomains() {
   });
 }
 
-/** Domains open for registration — public pages. */
+/** The student link's cluster (college) and its domains open for registration — public pages. */
 export function usePublicDomains() {
+  const cluster = useStudentCluster();
   return useQuery({
-    queryKey: domainKeys.public,
-    queryFn: () => api.get<{ domains: DomainOption[] }>('/students/domains'),
+    queryKey: [...domainKeys.public, cluster],
+    queryFn: () => api.get<{ cluster: { slug: string; name: string }; domains: DomainOption[] }>('/students/domains'),
     staleTime: 60_000,
   });
 }

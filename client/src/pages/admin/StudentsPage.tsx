@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Pencil, Search, Trash2 } from 'lucide-react';
+import { Merge, Pencil, Search, Trash2 } from 'lucide-react';
 import { useNavigate, useOutletContext } from 'react-router-dom';
 import { BULK_DELETE_CONFIRMATION, SESSION_STATUSES, SESSION_STATUS_LABELS } from '@test-orbit/shared';
 import { Button } from '@/components/ui/Button';
@@ -14,6 +14,7 @@ import { useAdminList, useDebounced } from '@/hooks/useAdmin';
 import { useAdminDomains } from '@/hooks/useDomains';
 import { api, errorMessage } from '@/services/api';
 import type { AdminUser, Paged } from '@/types/api';
+import { MergeCollegesDialog } from './components/MergeCollegesDialog';
 import { StudentEditDialog } from './components/StudentEditDialog';
 
 interface StudentRow {
@@ -35,7 +36,7 @@ export function useStudentFilters() {
 function useInvalidateStudents() {
   const qc = useQueryClient();
   return () => {
-    for (const key of ['students', 'student', 'student-filters', 'dashboard', 'domains', 'reports', 'assessments']) void qc.invalidateQueries({ queryKey: ['admin', key] });
+    for (const key of ['students', 'student', 'student-filters', 'dashboard', 'domains', 'reports', 'assessments', 'reentry']) void qc.invalidateQueries({ queryKey: ['admin', key] });
   };
 }
 
@@ -48,6 +49,7 @@ export function StudentsPage() {
   const [editing, setEditing] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<StudentRow | null>(null);
   const [deleteAllOpen, setDeleteAllOpen] = useState(false);
+  const [mergeOpen, setMergeOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [filters, setFilters] = useState({ domain: '', college: '', department: '', yearOfPassing: '', status: '' });
   const [page, setPage] = useState(1);
@@ -77,9 +79,14 @@ export function StudentsPage() {
         description="Registered students. Open a student to see full details, answers and event history."
         actions={
           isAdmin && (
-            <Button variant="secondary" className="border-red-200 text-red-700 hover:border-red-300 hover:bg-red-50" icon={<Trash2 className="size-4" />} onClick={() => setDeleteAllOpen(true)}>
-              Delete all students
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="secondary" icon={<Merge className="size-4" />} onClick={() => setMergeOpen(true)}>
+                Merge college names
+              </Button>
+              <Button variant="secondary" className="border-red-200 text-red-700 hover:border-red-300 hover:bg-red-50" icon={<Trash2 className="size-4" />} onClick={() => setDeleteAllOpen(true)}>
+                Delete all students
+              </Button>
+            </div>
           )
         }
       />
@@ -186,6 +193,15 @@ export function StudentsPage() {
       <StudentEditDialog studentId={editing} onClose={() => setEditing(null)} onSaved={invalidate} />
       <StudentDeleteDialog student={deleting} onClose={() => setDeleting(null)} onDone={invalidate} />
       <DeleteAllStudentsDialog open={deleteAllOpen} onClose={() => setDeleteAllOpen(false)} onDone={invalidate} />
+      <MergeCollegesDialog
+        open={mergeOpen}
+        onClose={() => setMergeOpen(false)}
+        onDone={() => {
+          // The merged name may no longer match the college filter that was selected.
+          setFilters((f) => ({ ...f, college: '' }));
+          invalidate();
+        }}
+      />
     </>
   );
 }
@@ -280,16 +296,17 @@ function DeleteAllStudentsDialog({ open, onClose, onDone }: { open: boolean; onC
   }, [open]);
   const preview = useQuery({
     queryKey: ['admin', 'students', 'delete-all-preview'],
-    queryFn: () => api.get<{ total: number; toDelete: number; toArchive: number; skipped: number }>('/admin/students/delete-all/preview'),
+    queryFn: () => api.get<{ total: number; toDelete: number; toArchive: number; toPurge: number }>('/admin/students/delete-all/preview'),
     enabled: open,
     gcTime: 0,
   });
   const run = useMutation({
-    mutationFn: () => api.post<{ deleted: number; archived: number; skipped: number }>('/admin/students/delete-all', { confirm: typed }),
+    mutationFn: () => api.post<{ deleted: number; archived: number; purged: number }>('/admin/students/delete-all', { confirm: typed }),
     onSuccess: (r) => {
+      const removed = r.deleted + r.archived + r.purged;
       toast.success(
-        `${r.deleted + r.archived} student${r.deleted + r.archived === 1 ? '' : 's'} removed`,
-        [`${r.deleted} deleted`, r.archived && `${r.archived} archived (results kept)`, r.skipped && `${r.skipped} skipped (assessment in progress or under review)`].filter(Boolean).join(', '),
+        `${removed} student${removed === 1 ? '' : 's'} removed`,
+        [`${r.deleted + r.purged} deleted`, r.archived && `${r.archived} archived (results kept)`].filter(Boolean).join(', '),
       );
       onDone();
       onClose();
@@ -297,7 +314,7 @@ function DeleteAllStudentsDialog({ open, onClose, onDone }: { open: boolean; onC
     onError: (e) => toast.error('Could not delete students', errorMessage(e)),
   });
   const p = preview.data;
-  const affected = p ? p.toDelete + p.toArchive : 0;
+  const affected = p ? p.toDelete + p.toArchive + p.toPurge : 0;
   return (
     <Dialog
       open={open}
@@ -325,7 +342,7 @@ function DeleteAllStudentsDialog({ open, onClose, onDone }: { open: boolean; onC
             <ul className="list-disc space-y-0.5 pl-5">
               <li>{p.toDelete} without assessment history: permanently deleted.</li>
               <li>{p.toArchive} with finished assessments: archived (results, events and audit records kept).</li>
-              {p.skipped > 0 && <li>{p.skipped} with an assessment in progress or under review: skipped.</li>}
+              {p.toPurge > 0 && <li>{p.toPurge} with an assessment in progress or under review: permanently deleted together with that assessment.</li>}
             </ul>
           </Alert>
           {affected > 0 && (

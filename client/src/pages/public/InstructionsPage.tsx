@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, CheckCircle2, Clock, Code2, Eye, ListChecks, PlayCircle, Save, Wifi, XCircle } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
+import { useStudentPath } from '@/components/ClusterScope';
 import { Button } from '@/components/ui/Button';
 import { Card, CardBody, CardHeader } from '@/components/ui/Card';
 import { Checkbox, Select } from '@/components/ui/Form';
@@ -21,6 +22,7 @@ export function InstructionsPage() {
 
 function Instructions({ profile }: { profile: StudentProfile }) {
   const navigate = useNavigate();
+  const to = useStudentPath();
   const qc = useQueryClient();
   const toast = useToast();
   const [agreed, setAgreed] = useState(false);
@@ -46,12 +48,12 @@ function Instructions({ profile }: { profile: StudentProfile }) {
     mutationFn: () => api.post<{ sessionId: string; resumed: boolean }>('/assessment/start'),
     onSuccess: async (r) => {
       await qc.invalidateQueries({ queryKey: studentKeys.me });
-      navigate(`/assessment/${r.sessionId}`, { replace: true });
+      navigate(to(`/assessment/${r.sessionId}`), { replace: true });
     },
     onError: async (e) => {
       if (e instanceof ApiError && e.code === 'ASSESSMENT_ALREADY_STARTED') {
         await qc.invalidateQueries({ queryKey: studentKeys.me });
-        navigate('/session-status');
+        navigate(to('/session-status'));
         return;
       }
       toast.error('Could not start the assessment', errorMessage(e));
@@ -84,9 +86,11 @@ function Instructions({ profile }: { profile: StudentProfile }) {
       text: `Tab switching, leaving the assessment window, and camera or microphone disconnections are monitored and recorded. ${
         a.proctoring.eventRules.TAB_HIDDEN === 'TAB_SWITCH'
           ? a.proctoring.tabSwitchMaxWarnings === 1
-            ? 'You get one warning for switching tabs; a second switch ends your session. '
+            ? `You get one warning for switching tabs${a.proctoring.eventRules.WINDOW_BLUR === 'TAB_SWITCH' ? ' or leaving the assessment window' : ''}; doing it a second time ends your session. `
             : `You get ${a.proctoring.tabSwitchMaxWarnings} tab-switch warning(s); the next switch ends your session. `
           : ''
+      }${
+        a.proctoring.eventRules.MULTIPLE_FACES_DETECTED === 'ONE_WARNING' ? 'If more than one person is seen on camera you get one warning; the second time ends your session. ' : ''
       }Other monitored events give ${a.proctoring.generalMaxWarnings} warning(s) before the next one ends your session. An ended session keeps your saved answers and is sent to the placement team for review.`,
     },
     ...(a.proctoring.faceDetectionEnabled || a.proctoring.speechDetectionEnabled
@@ -193,7 +197,7 @@ function Instructions({ profile }: { profile: StudentProfile }) {
               <Readiness ok={a.checks.deviceCheck} label="Camera & microphone check" />
               <Readiness ok={a.checks.identityPhoto} label="Identity photo confirmed" />
               {!checksOk && (
-                <Link to="/device-check" className="inline-block pt-1 text-sm font-medium text-brand-700 hover:underline">
+                <Link to={to('/device-check')} className="inline-block pt-1 text-sm font-medium text-brand-700 hover:underline">
                   Go back to the device check
                 </Link>
               )}

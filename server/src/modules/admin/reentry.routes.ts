@@ -2,12 +2,14 @@ import { Router } from 'express';
 import { SESSION_STATUS_LABELS, reentryDecisionSchema, reentryListQuerySchema } from '@test-orbit/shared';
 import { z } from 'zod';
 import { audit } from '../../lib/audit.js';
+import { currentClusterId } from '../../lib/cluster.js';
 import { generateResumeCode, hashToken } from '../../lib/crypto.js';
 import { conflict, notFound, unprocessable } from '../../lib/errors.js';
 import { Prisma, prisma, type Tx } from '../../lib/prisma.js';
 import { getSettings } from '../../lib/settings.js';
 import { requireRole } from '../../middleware/auth.js';
 import { finalizeSession, lockSession } from '../assessment/lifecycle.js';
+import { collegeWhere } from '../students/college.service.js';
 import { buildSessionDetail } from './sessionDetail.js';
 import { studentSearchWhere } from './students.routes.js';
 
@@ -26,8 +28,9 @@ reentryRouter.get('/', async (req, res) => {
     ...(q.from || q.to ? { createdAt } : {}),
     student: {
       AND: [
+        { clusterId: currentClusterId() },
         studentSearchWhere(q.search),
-        q.college ? { collegeName: { equals: q.college, mode: 'insensitive' } } : {},
+        await collegeWhere(q.college),
         q.domain ? { domain: { slug: q.domain } } : {},
       ],
     },

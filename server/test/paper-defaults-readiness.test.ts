@@ -2,7 +2,7 @@ import { DEFAULT_SETTINGS } from '@test-orbit/shared';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { prisma } from '../src/lib/prisma.js';
 import { clearSettingsCache } from '../src/lib/settings.js';
-import { adminAgent, completeDeviceCheck, createPaper, newAgent, patch, post, put, registerStudent, resetDb, seedQuestions, type Agent } from './helpers.js';
+import { DEFAULT_SETTINGS_KEY, adminAgent, completeDeviceCheck, createPaper, domainKey, newAgent, patch, post, put, registerStudent, resetDb, seedQuestions, type Agent } from './helpers.js';
 
 beforeEach(resetDb);
 
@@ -110,7 +110,7 @@ describe('question changes that would make an active paper unready', () => {
 
   it('counts eligibility exactly like the assessment start (a broken MCQ does not count as available)', async () => {
     const [id] = await seedQuestions('ai-ml', { A: { mcq: 1 } });
-    const domain = await prisma.domain.findUniqueOrThrow({ where: { slug: 'ai-ml' } });
+    const domain = await prisma.domain.findUniqueOrThrow({ where: domainKey('ai-ml') });
     await prisma.question.create({ data: { domainId: domain.id, section: 'A', type: 'MCQ', text: 'Broken?', marks: 1, contentHash: 'broken', options: { create: [{ text: 'Only', isCorrect: true, position: 1 }] } } });
     await createPaper('ai-ml', { A: 1 });
     // Two active questions in A, but only one is eligible: deactivating it must warn.
@@ -164,7 +164,7 @@ describe('Question Paper Defaults setting', () => {
     expect((await admin.get('/api/admin/settings/paper-defaults')).body).toEqual({ paperDefaults: { durationMinutes: 15, sectionCounts: { A: 1, B: 0, C: 0, D: 0, E: 0 } } });
     // A settings row written before this feature has no paperDefaults at all.
     const { paperDefaults: _omit, ...legacy } = DEFAULT_SETTINGS;
-    await prisma.systemSetting.update({ where: { key: 'app' }, data: { value: legacy } });
+    await prisma.systemSetting.update({ where: { key: DEFAULT_SETTINGS_KEY }, data: { value: legacy } });
     clearSettingsCache();
     expect((await admin.get('/api/admin/settings/paper-defaults')).body.paperDefaults).toEqual({ durationMinutes: 15, sectionCounts: { A: 1, B: 0, C: 0, D: 0, E: 0 } });
   });
@@ -174,7 +174,7 @@ describe('Question Paper Defaults setting', () => {
     expect(res.body).toEqual({ paperDefaults: valid });
     clearSettingsCache(); // as after a restart
     expect((await admin.get('/api/admin/settings/paper-defaults')).body.paperDefaults).toEqual(valid);
-    expect(((await prisma.systemSetting.findUniqueOrThrow({ where: { key: 'app' } })).value as { paperDefaults: unknown }).paperDefaults).toEqual(valid);
+    expect(((await prisma.systemSetting.findUniqueOrThrow({ where: { key: DEFAULT_SETTINGS_KEY } })).value as { paperDefaults: unknown }).paperDefaults).toEqual(valid);
     expect((await prisma.adminAuditLog.findFirstOrThrow({ where: { action: 'PAPER_DEFAULTS_UPDATED' } })).details).toMatchObject({
       previous: { durationMinutes: 15 },
       next: valid,

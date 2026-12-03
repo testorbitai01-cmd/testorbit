@@ -1,14 +1,18 @@
 import { DEFAULT_SETTINGS, settingsSchema, type Settings } from '@test-orbit/shared';
+import { currentClusterId } from './cluster.js';
 import { prisma, type Tx } from './prisma.js';
 
-const KEY = 'app';
+/** Each cluster has its own settings row. */
+export const settingsKey = (clusterId: string) => `cluster:${clusterId}`;
 const CACHE_MS = 5000;
-let cache: { value: Settings; at: number } | null = null;
+const cache = new Map<string, { value: Settings; at: number }>();
 
-/** Current system settings, merged over defaults and validated. Cached briefly. */
+/** Current cluster's settings, merged over defaults and validated. Cached briefly. */
 export async function getSettings(tx: Tx = prisma): Promise<Settings> {
-  if (cache && Date.now() - cache.at < CACHE_MS) return cache.value;
-  const row = await tx.systemSetting.findUnique({ where: { key: KEY } });
+  const key = settingsKey(currentClusterId());
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.value;
+  const row = await tx.systemSetting.findUnique({ where: { key } });
   let value = DEFAULT_SETTINGS;
   if (row) {
     const stored = row.value as Partial<Record<keyof Settings, object>> & { paperDefaults?: { sectionCounts?: object } };
@@ -27,7 +31,7 @@ export async function getSettings(tx: Tx = prisma): Promise<Settings> {
     if (parsed.success) value = parsed.data;
     else console.warn('[settings] stored settings invalid, using defaults');
   }
-  cache = { value, at: Date.now() };
+  cache.set(key, { value, at: Date.now() });
   return value;
 }
 
@@ -36,20 +40,22 @@ export async function getSettings(tx: Tx = prisma): Promise<Settings> {
  * so two concurrent saves cannot overwrite each other's changes.
  */
 export async function lockAndReadSettings(tx: Tx): Promise<Settings> {
-  await tx.$queryRaw`SELECT key FROM "SystemSetting" WHERE key = ${KEY} FOR UPDATE`;
-  cache = null;
+  const key = settingsKey(currentClusterId());
+  await tx.$queryRaw`SELECT key FROM "SystemSetting" WHERE key = ${key} FOR UPDATE`;
+  cache.delete(key);
   return getSettings(tx);
 }
 
-export async function saveSettings(value: Settings, adminId: string, tx: Tx = prisma): Promise<void> {
+export async function saveSettings(value: Settings, adminId: string | null, tx: Tx = prisma, clusterId = currentClusterId()): Promise<void> {
+  const key = settingsKey(clusterId);
   await tx.systemSetting.upsert({
-    where: { key: KEY },
+    where: { key },
     update: { value, updatedById: adminId },
-    create: { key: KEY, value, updatedById: adminId },
+    create: { key, value, updatedById: adminId },
   });
-  cache = null;
+  cache.delete(key);
 }
 
 export function clearSettingsCache() {
-  cache = null;
+  cache.clear();
 }

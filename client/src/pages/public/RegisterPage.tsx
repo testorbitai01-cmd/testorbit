@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useForm, type FieldErrors, type Path, type UseFormRegister } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { GraduationCap, UserRound, Target, CheckCircle2 } from 'lucide-react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import {
@@ -14,6 +14,7 @@ import {
   type Registration,
   type RegistrationInput,
 } from '@test-orbit/shared';
+import { useStudentCluster, useStudentPath } from '@/components/ClusterScope';
 import { Button } from '@/components/ui/Button';
 import { Card, CardBody, CardHeader } from '@/components/ui/Card';
 import { Checkbox, Field, Input, Select } from '@/components/ui/Form';
@@ -51,6 +52,7 @@ type FormValues = RegistrationInput;
 
 export function RegisterPage() {
   const { data: profile, isLoading } = useStudentProfile();
+  const to = useStudentPath();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const toast = useToast();
@@ -59,6 +61,8 @@ export function RegisterPage() {
   const [formError, setFormError] = useState<string | null>(null);
 
   const domainsQuery = usePublicDomains();
+  const cluster = useStudentCluster();
+  const colleges = useQuery({ queryKey: ['colleges', cluster], queryFn: () => api.get<{ colleges: string[] }>('/students/colleges'), staleTime: 60_000 });
   const domains = domainsQuery.data?.domains ?? [];
 
   const {
@@ -90,7 +94,7 @@ export function RegisterPage() {
   }, [hasPg, setValue]);
 
   if (isLoading) return <LoadingState />;
-  if (profile) return <Navigate to={pathForStep(profile.nextStep, profile.session?.id)} replace />;
+  if (profile) return <Navigate to={to(pathForStep(profile.nextStep, profile.session?.id))} replace />;
 
   const onSubmit = handleSubmit(
     async (values) => {
@@ -99,7 +103,7 @@ export function RegisterPage() {
         const created = await api.post<StudentProfile>('/students/register', values);
         qc.setQueryData(studentKeys.me, created);
         toast.success('Registration complete', 'Next, check your camera and microphone.');
-        navigate('/device-check');
+        navigate(to('/device-check'));
       } catch (e) {
         if (e instanceof ApiError) {
           for (const [field, message] of Object.entries(e.fieldErrors)) setError(field as Path<FormValues>, { message });
@@ -130,7 +134,21 @@ export function RegisterPage() {
             <TextField name="mobileNumber" label="Mobile number" register={register} errors={errors} inputMode="tel" autoComplete="tel" hint="10-digit Indian mobile number" />
             <TextField name="collegeEmail" label="College email address" register={register} errors={errors} type="email" autoComplete="email" />
             <TextField name="personalEmail" label="Personal email address" register={register} errors={errors} type="email" autoComplete="email" />
-            <TextField name="collegeName" label="College / institution name" register={register} errors={errors} autoComplete="organization" className="sm:col-span-2" />
+            <TextField
+              name="collegeName"
+              label="College / institution name"
+              register={register}
+              errors={errors}
+              autoComplete="organization"
+              list="college-names"
+              hint="Pick your college from the suggestions if it is listed, so everyone from your college uses the same name."
+              className="sm:col-span-2"
+            />
+            <datalist id="college-names">
+              {(colleges.data?.colleges ?? []).map((c) => (
+                <option key={c} value={c} />
+              ))}
+            </datalist>
             <TextField name="location" label="Location (city)" register={register} errors={errors} autoComplete="address-level2" />
             <Field label="Department" required error={errors.department?.message}>
               {({ id, describedBy, invalid }) => (
