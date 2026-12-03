@@ -24,7 +24,7 @@ studentRouter.get('/colleges', async (_req, res) => {
   res.json({ colleges: (await collegeGroups()).map((g) => g.name) });
 });
 
-studentRouter.post('/register', registrationLimiter, async (req, res) => {
+studentRouter.post('/register', ...registrationLimiter, async (req, res) => {
   const input = registrationSchema.parse(req.body);
   const student = await registerStudent(input);
   await startStudentSession(req, res, student.id);

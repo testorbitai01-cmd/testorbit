@@ -9,6 +9,8 @@ coverage/
 # Local identity-photo storage (never commit student photos)
 storage/
 uploads/
+# Database exports (admin password hashes, answer keys, student PII) — keep off Git
+backups/
 .DS_Store
 .vscode/*
 !.vscode/extensions.json
@@ -18,3 +20,6 @@ client/public/mediapipe/
 
 # Question papers with answer keys (kept local only)
 QN Paper/
+
+# YUKTI Agent is its own repository (github.com/testorbitai01-cmd/YUKTI-Agent-), checked out here
+/yukti-agent/
