@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Merge, Pencil, Search, Trash2 } from 'lucide-react';
+import { Download, Merge, Pencil, Search, Trash2 } from 'lucide-react';
 import { useNavigate, useOutletContext } from 'react-router-dom';
 import { BULK_DELETE_CONFIRMATION, SESSION_STATUSES, SESSION_STATUS_LABELS } from '@test-orbit/shared';
 import { Button } from '@/components/ui/Button';
@@ -12,7 +12,7 @@ import { DataTable, Pagination } from '@/components/ui/Table';
 import { useToast } from '@/components/ui/Toast';
 import { useAdminList, useDebounced } from '@/hooks/useAdmin';
 import { useAdminDomains } from '@/hooks/useDomains';
-import { api, errorMessage } from '@/services/api';
+import { api, buildUrl, errorMessage } from '@/services/api';
 import type { AdminUser, Paged } from '@/types/api';
 import { MergeCollegesDialog } from './components/MergeCollegesDialog';
 import { StudentEditDialog } from './components/StudentEditDialog';
@@ -57,14 +57,9 @@ export function StudentsPage() {
   const debounced = useDebounced(search);
   const options = useStudentFilters();
 
-  const list = useAdminList<Paged<StudentRow>>('students', '/admin/students', {
-    search: debounced || undefined,
-    ...Object.fromEntries(Object.entries(filters).filter(([, v]) => v)),
-    page,
-    pageSize: 20,
-    sortBy: sort.by,
-    sortDir: sort.dir,
-  });
+  // The same search, filters and order drive the table and the download.
+  const params = { search: debounced || undefined, ...Object.fromEntries(Object.entries(filters).filter(([, v]) => v)), sortBy: sort.by, sortDir: sort.dir };
+  const list = useAdminList<Paged<StudentRow>>('students', '/admin/students', { ...params, page, pageSize: 20 });
 
   const setFilter = (k: keyof typeof filters, v: string) => {
     setFilters((f) => ({ ...f, [k]: v }));
@@ -86,6 +81,14 @@ export function StudentsPage() {
               <Button variant="secondary" className="border-red-200 text-red-700 hover:border-red-300 hover:bg-red-50" icon={<Trash2 className="size-4" />} onClick={() => setDeleteAllOpen(true)}>
                 Delete all students
               </Button>
+              <a
+                href={buildUrl('/admin/students/export.csv', params)}
+                className="inline-flex h-10 items-center gap-2 rounded-lg bg-brand-600 px-4 text-sm font-medium text-white hover:bg-brand-700"
+                title="Name, email, phone number, college name and department of the students shown (all pages), as a CSV file for Excel"
+                download
+              >
+                <Download className="size-4" /> Download students
+              </a>
             </div>
           )
         }

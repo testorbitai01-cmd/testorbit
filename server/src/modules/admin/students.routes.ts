@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { BULK_DELETE_CONFIRMATION, collegeMergeSchema, deleteAllStudentsSchema, registrationSchema, studentListQuerySchema } from '@test-orbit/shared';
+import { BULK_DELETE_CONFIRMATION, collegeMergeSchema, deleteAllStudentsSchema, registrationSchema, studentListQuerySchema, toCsv } from '@test-orbit/shared';
 import { z } from 'zod';
 import { audit } from '../../lib/audit.js';
 import { currentClusterId } from '../../lib/cluster.js';
@@ -33,10 +33,11 @@ export function studentSearchWhere(search?: string): Prisma.StudentWhereInput {
   };
 }
 
-/** Main student table — intentionally returns only name, mobile number and college. */
-adminStudentsRouter.get('/', async (req, res) => {
-  const q = studentListQuerySchema.parse(req.query);
-  const where: Prisma.StudentWhereInput = {
+type StudentFilters = Pick<z.infer<typeof studentListQuerySchema>, 'search' | 'domain' | 'college' | 'department' | 'yearOfPassing' | 'status'>;
+
+/** Students of the current cluster matching the Students page search and filters. */
+async function studentListWhere(q: StudentFilters): Promise<Prisma.StudentWhereInput> {
+  return {
     AND: [
       { archivedAt: null, clusterId: currentClusterId() },
       studentSearchWhere(q.search),
@@ -47,6 +48,12 @@ adminStudentsRouter.get('/', async (req, res) => {
       q.status === 'NOT_STARTED' ? { sessions: { none: {} } } : q.status ? { sessions: { some: { status: q.status } } } : {},
     ],
   };
+}
+
+/** Main student table — intentionally returns only name, mobile number and college. */
+adminStudentsRouter.get('/', async (req, res) => {
+  const q = studentListQuerySchema.parse(req.query);
+  const where = await studentListWhere(q);
   const [total, items] = await Promise.all([
     prisma.student.count({ where }),
     prisma.student.findMany({
@@ -58,6 +65,31 @@ adminStudentsRouter.get('/', async (req, res) => {
     }),
   ]);
   res.json({ items, total, page: q.page, pageSize: q.pageSize });
+});
+
+const MAX_STUDENT_EXPORT_ROWS = 50_000;
+
+/**
+ * Students → "Download students": contact details of the students the page shows (same search,
+ * filters and order, every page). Admins only; every download is audit-logged with its filters.
+ */
+adminStudentsRouter.get('/export.csv', requireRole('ADMIN'), async (req, res) => {
+  const { page: _page, pageSize: _pageSize, ...q } = studentListQuerySchema.parse(req.query);
+  const students = await prisma.student.findMany({
+    where: await studentListWhere(q),
+    select: { fullName: true, collegeEmail: true, mobileNumber: true, collegeName: true, department: true },
+    orderBy: [{ [q.sortBy]: q.sortDir }, { id: 'asc' }],
+    take: MAX_STUDENT_EXPORT_ROWS,
+  });
+  const csv = toCsv(
+    ['Name', 'Email', 'Phone number', 'College name', 'Department'],
+    students.map((s) => [s.fullName, s.collegeEmail, s.mobileNumber, s.collegeName, s.department]),
+  );
+  await audit(req, { action: 'STUDENTS_EXPORTED', entityType: 'Student', details: { rows: students.length, filters: q } });
+  const stamp = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="students-${req.cluster?.slug ?? 'default'}-${stamp}.csv"`);
+  res.send(String.fromCharCode(0xfeff) + csv); // UTF-8 BOM so Excel detects the encoding
 });
 
 /** Distinct values for filter dropdowns. */
